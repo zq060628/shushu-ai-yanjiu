@@ -1,0 +1,134 @@
+/* Workspace quick navigation. Uses the existing product colors and native dialog. */
+.workbench-app #workspace-switcher-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+.workbench-app #workspace-switcher-open kbd {
+  padding: 2px 5px;
+  border: 1px solid #dce3ee;
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 400;
+  color: #64748b;
+  background: #f8fafd;
+}
+.research-app dialog.workspace-switcher {
+  width: min(580px, calc(100vw - 32px));
+  max-height: min(740px, calc(100dvh - 40px));
+  padding: 20px;
+  border-radius: 16px;
+  overflow: hidden;
+}
+.research-app dialog.workspace-switcher[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.switcher-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.switcher-header h2 {
+  margin: 0;
+  font-size: 20px;
+  color: var(--text);
+}
+.workspace-switcher > label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.research-app #workspace-switcher-query {
+  min-height: 48px;
+  flex-shrink: 0;
+  font-size: 16px;
+  width: 100%;
+  margin: 0;
+}
+.switcher-status,
+.switcher-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.switcher-results {
+  display: grid;
+  gap: 4px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 3px;
+  margin-inline: -3px;
+}
+.research-app .switcher-destination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 68px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--text);
+  background: #fff;
+  text-align: left;
+}
+.switcher-destination > span:first-child {
+  min-width: 0;
+}
+.switcher-destination b {
+  display: block;
+  font-size: 15px;
+  line-height: 1.7;
+}
+.switcher-destination small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  line-height: 1.7;
+}
+.switcher-target {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.research-app .switcher-destination[aria-current="page"] {
+  background: #f0f5ff;
+  border-color: #dce7f9;
+  box-shadow: inset 2px 0 var(--accent);
+}
+.research-app .switcher-destination:hover,
+.research-app .switcher-destination:focus-visible {
+  background: #f3f7fd;
+  border-color: #b4c6e1;
+  filter: none;
+}
+
+@media (max-width: 1280px) {
+  .workbench-app #workspace-switcher-open kbd {
+    display: none;
+  }
+}
+@media (max-width: 760px) {
+  .research-app dialog.workspace-switcher {
+    padding: 16px;
+    max-height: calc(100dvh - 24px);
+  }
+  .research-app .switcher-destination {
+    padding: 10px;
+    gap: 10px;
+  }
+}

@@ -1,0 +1,30 @@
+{
+	admin off
+	auto_https off
+}
+
+https://:8443 {
+	tls /run/secrets/tls-fullchain.pem /run/secrets/tls-key.pem
+	@unrecognized_host not host {$LEDGER_TEAM_TLS_HOST}
+	respond @unrecognized_host "Unrecognized host" 421
+	header {
+		-Server
+		Strict-Transport-Security "max-age=86400"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	request_body {
+		max_size 32MB
+	}
+	# No access-log directive: URLs can contain unpublished search terms.
+	# Caddy ignores untrusted incoming X-Forwarded-* by default.
+	reverse_proxy api:8765 {
+		header_up -Forwarded
+		lb_try_duration 0
+		transport http {
+			keepalive off
+			dial_timeout 5s
+			response_header_timeout 180s
+		}
+	}
+}

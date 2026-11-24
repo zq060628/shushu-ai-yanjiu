@@ -1,0 +1,149 @@
+.call-investigation {
+  margin: 20px 0;
+  border-top: 1px solid var(--line, #d9e1ee);
+  padding-top: 16px;
+}
+.research-app .budget-summary {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  font-variant-numeric: tabular-nums;
+}
+.research-app .budget-summary :is(th, td) {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.call-investigation > summary {
+  min-height: 44px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.call-filter {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 16px;
+}
+.call-filter label {
+  margin: 0;
+}
+.call-filter label:nth-of-type(2) {
+  grid-column: 2;
+  grid-row: 1;
+}
+.call-filter select {
+  grid-column: 1;
+  grid-row: 2;
+}
+.call-filter input {
+  grid-column: 2;
+  grid-row: 2;
+}
+.call-filter button {
+  justify-self: start;
+}
+.call-ledger button {
+  min-height: 44px;
+}
+.call-ledger .call-summary {
+  font-variant-numeric: tabular-nums;
+  margin-block: 16px;
+}
+.call-list,
+.call-events {
+  padding: 0;
+  list-style: none;
+}
+.call-row,
+.call-events > li {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line, #d9e1ee);
+}
+.call-row > button {
+  font-weight: 600;
+  text-align: left;
+}
+.call-row > p,
+.call-events p {
+  margin: 8px 0;
+}
+.call-money {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+.call-money dt {
+  color: var(--muted, #52617a);
+  font-size: 12px;
+}
+.call-money dd {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.call-money > div:last-child dd {
+  font-weight: 650;
+  color: var(--ink, #182b49);
+}
+.call-meta {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: 8px 12px;
+  padding-block: 16px;
+}
+.call-meta dt {
+  color: var(--muted, #52617a);
+}
+.call-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.call-pager {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 16px;
+}
+.call-error:empty {
+  display: none;
+}
+.call-error {
+  border-left: 3px solid #b35a11;
+  padding-left: 12px;
+  margin-block: 16px;
+}
+.call-state {
+  padding: 12px;
+  background: #f2f5fa;
+  border-radius: 6px;
+}
+@media (max-width: 480px) {
+  .research-app .budget-summary :is(th, td) {
+    padding: 8px 4px;
+    font-size: 12px;
+  }
+  .call-filter {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .call-filter label:nth-of-type(2),
+  .call-filter input,
+  .call-filter select {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  .call-filter label:nth-of-type(2) {
+    grid-row: 3;
+  }
+  .call-money {
+    gap: 8px;
+  }
+  .call-meta {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .call-meta dd {
+    margin-bottom: 8px;
+  }
+}

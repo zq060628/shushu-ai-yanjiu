@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "research-opportunity-ledger"
+version = "0.1.0"
+description = "Evidence-first research opportunity ledger for research groups"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "pydantic-settings>=2.6,<3",
+  "sqlalchemy>=2.0,<3",
+  "alembic>=1.14,<2",
+  "httpx>=0.27,<1",
+  "langgraph>=1.0,<2",
+  "psycopg[binary]>=3.2,<4",
+  "editables>=0.5,<1",
+  "pypdf==7.1.1",
+  "cryptography>=50.0.2",
+]
+
+[project.optional-dependencies]
+documents = ["docling>=2,<3"]
+
+[project.scripts]
+ledger = "research_ledger.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/research_ledger"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "shushu_ledger_migrations"
+"alembic.ini" = "shushu_ledger_migrations/alembic.ini"
+
+[tool.hatch.build]
+dev-mode-exact = true
+
+[tool.uv.sources]
+pypdf = { path = "vendor/pypdf-7.1.1-py3-none-any.whl" }

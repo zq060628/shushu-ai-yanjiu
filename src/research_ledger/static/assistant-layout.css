@@ -1,0 +1,355 @@
+/* Assistant component contract: task stays visible; only supporting material scrolls. */
+.research-app.mouse-theme #shushu-assistant {
+  display: grid;
+  grid-template-rows: auto auto minmax(100px, 1fr) auto;
+  background: #fff;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-head {
+  min-height: 60px;
+  padding: 10px 16px;
+  gap: 10px;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-head h2 {
+  font-size: 18px;
+  line-height: 1.35;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-head small {
+  font-size: 12px;
+  color: #65748a;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-close {
+  min-height: 40px;
+  min-width: 44px;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-step {
+  margin: 0;
+  padding: 12px 16px 14px;
+  border: 0;
+  border-bottom: 1px solid #dbe4ef;
+  border-radius: 0;
+  background: #f3f7ff;
+  box-shadow: none;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-task-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: #526781;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-task-line small {
+  font-size: 13px;
+  font-weight: 600;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-task-status {
+  border-radius: 4px;
+  padding: 2px 6px;
+  color: #003da3;
+  background: #e3ecfb;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-workflow {
+  display: flex;
+  gap: 4px;
+  list-style: none;
+  padding: 0;
+  margin: 9px 0 10px;
+  counter-reset: assistant-stage;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-workflow li {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 5px 2px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #65748a;
+  border-bottom: 2px solid #dbe4ef;
+  counter-increment: assistant-stage;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-workflow li::before {
+  content: counter(assistant-stage);
+  font-variant-numeric: tabular-nums;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-workflow li[aria-current="step"] {
+  color: #003da3;
+  font-weight: 700;
+  border-color: #003da3;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-step-title {
+  margin: 0 0 6px;
+  font-size: 17px;
+  line-height: 1.5;
+  color: #172f4d;
+  text-wrap: pretty;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-step-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: #42566f;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-links {
+  margin: 8px 0 0;
+  gap: 8px;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-links button {
+  font-size: 13px;
+  min-height: 40px;
+  padding: 7px 10px;
+  line-height: 1.5;
+  border-radius: 6px;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-step-actions {
+  flex-wrap: wrap;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-step-actions .assistant-next {
+  flex: 1 1 auto;
+  background: #003da3;
+  border-color: #003da3;
+  color: #fff;
+  font-weight: 600;
+  text-align: center;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-next:hover {
+  background: #003182;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-body {
+  min-height: 0;
+  padding: 0 16px 12px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  background: #fff;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-body p {
+  font-size: 14px;
+  line-height: 1.7;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-scope-panel {
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+  padding: 6px 0;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+}
+.research-app.mouse-theme #shushu-assistant details {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.research-app.mouse-theme #shushu-assistant summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 5px 0;
+  list-style: none;
+  color: #526781;
+  font-size: 13px;
+  line-height: 1.55;
+  cursor: pointer;
+}
+.research-app.mouse-theme #shushu-assistant summary::-webkit-details-marker {
+  display: none;
+}
+.research-app.mouse-theme #shushu-assistant summary::after {
+  content: "+";
+  flex: 0 0 18px;
+  text-align: center;
+  font-size: 17px;
+  color: #003da3;
+}
+.research-app.mouse-theme #shushu-assistant details[open] > summary::after {
+  content: "−";
+}
+.research-app.mouse-theme #shushu-assistant summary:focus-visible {
+  outline: 2px solid #003da3;
+  outline-offset: 2px;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-scope-label {
+  flex: 0 0 auto;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-scope-summary {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 400;
+  color: #65748a;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-scope-state {
+  margin: 4px 0;
+  color: #8b4b0f;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-scope-state:empty {
+  display: none;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-disclosure {
+  padding: 0;
+  border: 0;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-prompts button {
+  min-height: 36px;
+  padding: 5px 9px;
+  background: #f5f8fc;
+  border: 1px solid #e0e7f0;
+  border-radius: 6px;
+  color: #003da3;
+  font-size: 13px;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-empty {
+  margin: 10px 0;
+  color: #65748a;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-turn {
+  margin: 10px 0;
+  padding: 0 0 10px;
+  border: 0;
+  border-bottom: 1px solid #e0e7f0;
+  background: #fff;
+  box-shadow: none;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-question {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border: 0;
+  border-left: 3px solid #b8cef0;
+  border-radius: 0;
+  background: #f3f7ff;
+  color: #203f67;
+  font-size: 14px;
+  font-weight: 600;
+}
+.research-app.mouse-theme #shushu-assistant :is(.assistant-answer, .assistant-preview) {
+  margin: 6px 0;
+  line-height: 1.7;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-context {
+  font-size: 12px;
+  line-height: 1.7;
+  margin: 6px 0;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-history {
+  border-top: 1px solid #e0e7f0;
+  margin-top: 8px;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-history > summary {
+  color: #003da3;
+  font-weight: 600;
+}
+.research-app.mouse-theme #shushu-assistant .assistant-fold .assistant-fold {
+  padding-left: 8px;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form {
+  min-height: 0;
+  max-height: 250px;
+  padding: 10px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid #dbe4ef;
+  background: #f8faff;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form .assistant-mode-label,
+.research-app.mouse-theme #shushu-assistant #assistant-form > label.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-mode {
+  min-height: 40px;
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-question {
+  min-height: 56px;
+  height: 56px;
+  max-height: 112px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  font-size: 14px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-send {
+  min-height: 40px;
+  padding: 7px 16px;
+  font-size: 14px;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form > small {
+  margin: 5px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form[data-mode="help"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 8px;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form[data-mode="help"] #assistant-mode,
+.research-app.mouse-theme #shushu-assistant #assistant-form[data-mode="help"] > small,
+.research-app.mouse-theme #shushu-assistant #assistant-form[data-mode="help"] #assistant-error {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form[data-mode="help"] #assistant-question {
+  grid-column: 1;
+  margin: 0;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form[data-mode="help"] .assistant-submit {
+  grid-column: 2;
+  margin: 0;
+  align-items: stretch;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-form > p:empty,
+.research-app.mouse-theme #shushu-assistant #assistant-setup-actions:empty {
+  display: none;
+  margin: 0;
+}
+.research-app.mouse-theme #shushu-assistant #assistant-availability {
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+.research-app.mouse-theme #shushu-assistant[data-compact-view="true"] {
+  display: flex;
+  overflow-y: auto;
+}
+.research-app.mouse-theme #shushu-assistant[data-compact-view="true"] .assistant-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.research-app.mouse-theme #shushu-assistant[data-compact-view="true"] .assistant-step {
+  flex: 0 0 auto;
+}
+.research-app.mouse-theme #shushu-assistant[data-compact-view="true"] .assistant-body {
+  flex: 0 0 auto;
+  min-height: 110px;
+  max-height: 210px;
+}
+.research-app.mouse-theme #shushu-assistant[data-compact-view="true"] #assistant-form {
+  flex: 0 0 auto;
+  max-height: none;
+}
+@media (max-height: 500px) {
+  .research-app.mouse-theme #shushu-assistant #assistant-workflow {
+    display: none;
+  }
+}

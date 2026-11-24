@@ -1,0 +1,696 @@
+/* Team access uses the existing product palette and native, accessible controls. */
+body:not(.connected) {
+  --muted: #596b82;
+  background: var(--bg);
+}
+body:not(.connected) .project-picker,
+body:not(.connected) #logout,
+body:not(.connected) #identity {
+  display: none;
+}
+body:not(.connected) .topbar {
+  min-height: 76px;
+  padding-inline: max(28px, calc((100vw - 1120px) / 2));
+  background: var(--bg);
+  border-bottom-color: #e1e8f3;
+}
+body:not(.connected) main {
+  max-width: 1176px;
+  padding: 32px 28px 20px;
+}
+.team-login {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(40px, 6vw, 88px);
+  min-height: min(680px, calc(100dvh - 180px));
+  align-items: center;
+  margin: 0 auto 28px;
+}
+.team-login .collaboration-intro {
+  background: transparent;
+  color: var(--brand-deep);
+  padding: 20px 0;
+  display: flex;
+  flex-direction: column;
+}
+.login-intro-mark {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: #526787;
+  letter-spacing: 0.5px;
+}
+.login-intro-mark img {
+  width: 56px;
+  height: 56px;
+}
+.collaboration-intro h1 {
+  font-size: clamp(30px, 3.4vw, 44px);
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: -1px;
+  margin: 24px 0 16px;
+}
+.team-login .collaboration-lead {
+  font-size: 14px;
+  line-height: 1.9;
+  color: #526787;
+  max-width: 390px;
+  margin: 0;
+}
+.collaboration-flow {
+  margin: 28px 0;
+}
+.team-login .collaboration-flow > div {
+  position: relative;
+  display: flex;
+  gap: 16px;
+  padding: 0 0 24px;
+  border: 0;
+}
+.collaboration-flow > div:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 36px;
+  bottom: 4px;
+  left: 16px;
+  width: 1px;
+  background: #c5d5ec;
+}
+.team-login .collaboration-flow > div:last-child {
+  padding-bottom: 0;
+}
+.team-login .collaboration-flow > div > span {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid #c5d5ec;
+  background: #e9f0fb;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.collaboration-flow h2 {
+  font-size: 15px;
+  margin: 0 0 5px;
+}
+.team-login .collaboration-flow p {
+  font-size: 12px;
+  color: #526787;
+  margin: 0;
+}
+.team-login .collaboration-footnote {
+  border-top: 1px solid #dae3f1;
+  padding-top: 18px;
+  font-size: 11px;
+  color: #526787;
+}
+.collaboration-footnote span {
+  margin: 0 9px;
+  color: #8597b2;
+}
+.access-panel {
+  padding: 36px 38px;
+  min-width: 0;
+  background: #fff;
+  border: 1px solid #dee7f4;
+  border-radius: 20px;
+  box-shadow: 0 16px 48px -24px #183e713b;
+}
+.access-environment {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 24px;
+}
+#access-service {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#access-service::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #a4aeb4;
+}
+#access-service.available {
+  color: var(--accent);
+}
+#access-service.available::before {
+  background: var(--accent);
+}
+#access-service.unavailable {
+  color: var(--error);
+}
+.access-steps {
+  display: flex;
+  list-style: none;
+  padding: 0 0 20px;
+  margin: 0 0 22px;
+  border-bottom: 1px solid var(--line);
+  gap: 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.access-steps li:first-child::after {
+  content: "";
+  width: 28px;
+  height: 1px;
+  background: #cbd7e8;
+  margin-left: 5px;
+}
+.access-steps li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.access-steps b {
+  display: inline-grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  background: #edf1f3;
+  font-size: 12px;
+}
+.access-steps [aria-current] {
+  color: var(--accent);
+  font-weight: 600;
+}
+.access-steps [aria-current] b {
+  background: var(--accent);
+  color: white;
+}
+.access-panel h2 {
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.5px;
+  margin: 0 0 8px;
+}
+.access-description {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.8;
+  margin-bottom: 24px;
+}
+.credential-methods {
+  display: flex;
+  padding: 4px;
+  background: #edf2f9;
+  border: 1px solid #e3eaf4;
+  border-radius: 10px;
+  gap: 4px;
+  margin-bottom: 20px;
+}
+.credential-methods button {
+  flex: 1;
+  background: transparent;
+  color: var(--muted);
+  min-height: 42px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.credential-methods button[aria-pressed="true"] {
+  background: #fff;
+  color: var(--accent);
+  box-shadow: 0 2px 6px #183e7110;
+}
+.access-panel input,
+.access-panel select {
+  border-radius: 10px;
+  border-color: #8193ad;
+  min-height: 48px;
+}
+.access-panel input[type="file"] {
+  padding: 18px 14px;
+  border-style: dashed;
+  background: #f8faff;
+  min-height: 82px;
+  font-size: 12px;
+}
+.access-panel input[type="file"]::file-selector-button {
+  padding: 10px 14px;
+  background: white;
+  color: var(--accent);
+  border: 1px solid #c5d5ec;
+  border-radius: 7px;
+  cursor: pointer;
+  margin-right: 10px;
+}
+.access-panel .field-help {
+  font-size: 12px;
+  margin-bottom: 12px;
+}
+.access-primary {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 50px;
+  border-radius: 10px;
+  margin: 18px 0 0;
+  box-shadow: 0 4px 12px #003da31a;
+}
+.file-state {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.file-state:empty {
+  display: none;
+}
+.access-help {
+  margin-top: 20px;
+  padding: 16px 0 0;
+  border-top: 1px solid var(--line);
+}
+.access-help summary {
+  font-size: 13px;
+  color: #526787;
+  cursor: pointer;
+}
+.access-help p {
+  font-size: 12px;
+  line-height: 1.85;
+  color: var(--muted);
+}
+.access-help code {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.access-session-note {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.8;
+  margin-top: 20px;
+}
+.verified-member {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  background: var(--selected);
+  border: 1px solid #d9e5f6;
+  border-radius: 10px;
+  padding: 15px;
+  margin-bottom: 24px;
+}
+#member-initial {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 37px;
+  height: 37px;
+  background: #d6e3f6;
+  border-radius: 7px;
+  font-size: 18px;
+  color: var(--accent);
+}
+.verified-member > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.verified-member > div > span {
+  display: block;
+  color: var(--accent);
+  font-size: 11px;
+  margin-top: 2px;
+}
+.verified-member button {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 8px;
+  font-size: 12px;
+}
+#access-project-detail {
+  margin-top: 16px;
+  font-size: 13px;
+}
+.access-role {
+  display: inline-block;
+  background: #edf2f6;
+  color: #40576c;
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 4px;
+}
+#access-project-detail p {
+  margin: 10px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.access-project-description {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  max-height: 130px;
+  overflow: auto;
+}
+@media (max-width: 900px) {
+  .team-login {
+    gap: 28px;
+  }
+  .access-panel {
+    padding: 28px;
+  }
+}
+@media (max-width: 720px) {
+  body:not(.connected) main {
+    padding: 20px 18px 16px;
+  }
+  body:not(.connected) .topbar {
+    padding-inline: 22px;
+    min-height: 66px;
+  }
+  .team-login {
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+  .access-panel {
+    order: 0;
+    width: 100%;
+    padding: 24px;
+    border-radius: 16px;
+  }
+  .team-login .collaboration-intro {
+    order: 1;
+    padding: 8px 10px;
+  }
+  .collaboration-intro h1 {
+    font-size: 24px;
+    margin: 18px 0 10px;
+  }
+  .collaboration-lead {
+    max-width: none;
+  }
+  .collaboration-flow {
+    margin: 12px 0 24px;
+  }
+  .access-environment {
+    margin-bottom: 22px;
+  }
+}
+@media (max-width: 380px) {
+  .access-panel {
+    padding: 22px 18px;
+  }
+  .access-steps {
+    gap: 9px;
+    font-size: 12px;
+  }
+  .access-steps li:first-child::after {
+    width: 14px;
+    margin-left: 0;
+  }
+  .verified-member {
+    flex-wrap: wrap;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .credential-methods button {
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease;
+  }
+}
+
+/* Match the workspace's restrained surface and interaction hierarchy. */
+/* The entry uses a single matte brand surface; the research desk stays neutral. */
+@media (min-width: 721px) {
+  body.workbench-app .team-login .collaboration-intro {
+    background: #003da3;
+    border-color: #00388f;
+    color: #fff;
+    box-shadow: 0 16px 40px -24px #003da34d;
+  }
+  body.workbench-app .team-login .collaboration-intro :is(h1, h2) {
+    color: #fff;
+  }
+  body.workbench-app .team-login :is(.login-intro-mark, .collaboration-lead, .collaboration-footnote),
+  body.workbench-app .team-login .collaboration-flow p {
+    color: #d9e6ff;
+  }
+  body.workbench-app .team-login .collaboration-flow > div > span {
+    color: #fff;
+    background: #ffffff0f;
+    border-color: #ffffff52;
+  }
+  body.workbench-app .team-login .collaboration-footnote {
+    border-color: #ffffff38;
+  }
+  body.workbench-app .collaboration-intro h1 {
+    letter-spacing: -0.035em;
+    line-height: 1.45;
+  }
+}
+.team-login .access-panel {
+  border-color: #d9e2ef;
+  box-shadow:
+    0 2px 6px #20334e05,
+    0 18px 48px -30px #20334e26;
+}
+.team-login .credential-methods {
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--subtle);
+  gap: 4px;
+}
+.team-login .credential-methods button {
+  border-radius: 7px;
+}
+.team-login .credential-methods button[aria-pressed="true"] {
+  background: white;
+  color: var(--accent);
+  box-shadow: 0 1px 4px #1d355512;
+}
+.team-login .access-primary {
+  min-height: 48px;
+  margin-top: 22px;
+  border-radius: 9px;
+}
+.team-login input[type="file"] {
+  padding: 12px;
+  border-style: dashed;
+  background: #f8faff;
+}
+.team-login input[type="file"]::file-selector-button {
+  border: 1px solid var(--line);
+  background: white;
+  border-radius: 6px;
+  padding: 8px 12px;
+  color: var(--text);
+  margin-right: 12px;
+  font: inherit;
+  cursor: pointer;
+}
+.team-login .access-help {
+  padding-top: 20px;
+}
+.team-login .collaboration-flow {
+  gap: 24px;
+}
+.team-login .collaboration-flow h2 {
+  font-weight: 600;
+}
+.team-login .access-panel h2 {
+  letter-spacing: -0.025em;
+}
+.team-login .access-help > summary {
+  color: var(--text);
+}
+.team-login .credential-methods button {
+  min-height: 44px;
+}
+.team-login .access-session-note {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 720px) {
+  .team-login {
+    min-height: 0;
+  }
+  .team-login .access-panel {
+    padding: 26px 22px;
+  }
+}
+
+/* Login uses the same restrained blue, borders and control rhythm. */
+.team-login .access-panel {
+  border-color: #dbe3ee;
+  border-radius: 16px;
+  box-shadow:
+    0 4px 12px #20334e06,
+    0 24px 56px -32px #20334e30;
+}
+.team-login .access-panel h2 {
+  line-height: 1.45;
+  letter-spacing: -0.025em;
+}
+.team-login .credential-methods {
+  background: #f2f5f9;
+  border: 1px solid #e5eaf1;
+}
+.team-login .access-primary {
+  box-shadow: 0 1px 2px #003da31a;
+}
+.team-login .access-help {
+  border-top-color: #e4e9f1;
+}
+
+/* Frontend 119: an academic entry with a light introduction and focused form. */
+.workbench-app:not(.connected) main {
+  padding-top: 40px;
+}
+.workbench-app .team-login {
+  gap: clamp(32px, 5vw, 72px);
+  align-items: center;
+}
+body.workbench-app .team-login .collaboration-intro {
+  padding: 24px 8px 24px 20px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: #203452;
+}
+body.workbench-app .team-login .collaboration-intro h1 {
+  font-size: clamp(32px, 3.5vw, 44px);
+  color: #153964;
+  letter-spacing: -0.04em;
+  line-height: 1.45;
+  margin-top: 24px;
+}
+body.workbench-app .team-login .collaboration-intro h2 {
+  color: #263d5d;
+}
+body.workbench-app .team-login :is(.login-intro-mark, .collaboration-lead, .collaboration-footnote),
+body.workbench-app .team-login .collaboration-flow p {
+  color: #586d88;
+}
+body.workbench-app .team-login .login-intro-mark img {
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  background: transparent;
+}
+body.workbench-app .team-login .collaboration-lead {
+  font-size: 15px;
+  line-height: 1.9;
+}
+body.workbench-app .team-login .collaboration-flow {
+  margin: 32px 0;
+}
+body.workbench-app .team-login .collaboration-flow > div > span {
+  background: #fff;
+  border-color: #d6e1f0;
+  color: var(--accent);
+}
+body.workbench-app .team-login .collaboration-flow > div:not(:last-child)::after {
+  background: #d6e1f0;
+}
+body.workbench-app .team-login .collaboration-footnote {
+  border-color: #dfe6f0;
+}
+.team-login .access-panel {
+  padding: 32px;
+  border-radius: 16px;
+  border-color: #dfe5ef;
+  box-shadow:
+    0 2px 8px #18345205,
+    0 24px 64px -28px #18345226;
+}
+.team-login .access-panel h2 {
+  font-size: 24px;
+}
+.team-login .credential-methods {
+  border: 0;
+  padding: 4px;
+  background: #edf1f7;
+}
+.team-login .access-primary {
+  min-height: 48px;
+}
+.team-login .access-help > summary {
+  min-height: 44px;
+  display: list-item;
+  line-height: 1.75;
+  padding-block: 10px;
+}
+@media (max-width: 720px) {
+  .workbench-app:not(.connected) main {
+    padding-top: 20px;
+  }
+  .workbench-app .team-login {
+    gap: 28px;
+  }
+  .team-login .access-panel {
+    padding: 24px 20px;
+  }
+  body.workbench-app .team-login .collaboration-intro {
+    padding: 16px 8px;
+  }
+}
+
+/* Frontend 121: align the entry form and the collaboration timeline. */
+.team-login .access-panel {
+  border-top: 3px solid #003da3;
+}
+.team-login .access-description {
+  max-width: 38ch;
+  line-height: 1.8;
+}
+.team-login .access-steps {
+  padding-bottom: 20px;
+  border-bottom: 1px solid #e5eaf1;
+}
+.team-login .access-panel h2 {
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+.team-login .access-primary {
+  box-shadow: 0 2px 5px #003da31a;
+}
+.team-login .access-help {
+  border-top-color: #e5eaf1;
+}
+.team-login .credential-methods {
+  border-radius: 10px;
+}
+.team-login .credential-methods button {
+  border-radius: 7px;
+}
+
+.team-login .account-field + .account-field,
+.team-login #account-register-fields:not([hidden]) {
+  margin-top: 14px;
+}
+
+.team-login .account-field input,
+.team-login #migration-token {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.team-login .account-mode-switch {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 12px;
+  font-size: 0.875rem;
+}
+
+.team-login .account-mode-switch button {
+  padding: 8px 10px;
+  color: var(--accent);
+  min-height: 44px;
+}

@@ -1,0 +1,24 @@
+# Explicit opt-in overlay; Docker Compose >=2.24.4. Never run on its own.
+# The external runtime volume contains runtime credentials/assets only.
+services:
+  migrate:
+    command: [ledger, --settings-file, /run/secrets/restored-migration-settings.json, init]
+    secrets: !override [restored-migration-settings.json]
+  api:
+    command: [ledger, --team-deployment, --settings-file, /runtime/instance/runtime-settings.json, serve]
+    secrets: !reset []
+    volumes: !override ["restored-runtime:/runtime"]
+  worker:
+    command: [ledger, --team-deployment, --settings-file, /runtime/instance/runtime-settings.json, worker]
+    secrets: !reset []
+    volumes: !override ["restored-runtime:/runtime"]
+  maintenance:
+    secrets: !reset []
+    volumes: !override ["restored-runtime:/runtime:ro"]
+secrets:
+  restored-migration-settings.json:
+    file: ${LEDGER_TEAM_RESTORED_MIGRATION_FILE:?Set LEDGER_TEAM_RESTORED_MIGRATION_FILE}
+volumes:
+  restored-runtime:
+    external: true
+    name: ${LEDGER_TEAM_RESTORED_RUNTIME_VOLUME:?Set LEDGER_TEAM_RESTORED_RUNTIME_VOLUME}

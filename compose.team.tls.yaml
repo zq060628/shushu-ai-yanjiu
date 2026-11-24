@@ -1,0 +1,50 @@
+# Explicit overlay after compose.team.yaml (and restored overlay if needed).
+# Compose >=2.24.4; do not publish API's plaintext port through another overlay.
+services:
+  api:
+    ports: !reset []
+    environment:
+      FORWARDED_ALLOW_IPS: ${LEDGER_TEAM_GATEWAY_IP:-172.30.250.2}
+    networks: !override
+      database: {}
+      egress: {}
+      gateway:
+        ipv4_address: ${LEDGER_TEAM_API_GATEWAY_IP:-172.30.250.3}
+  gateway:
+    image: ${LEDGER_TEAM_GATEWAY_IMAGE:-shushu-research:gateway-tls}
+    build:
+      context: ./deploy/tls
+      dockerfile: Dockerfile
+    command: [caddy, run, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+    user: "1000:1000"
+    environment:
+      LEDGER_TEAM_TLS_HOST: ${LEDGER_TEAM_TLS_HOST:?Set LEDGER_TEAM_TLS_HOST}
+    ports: ["${LEDGER_TEAM_TLS_BIND_IP:-127.0.0.1}:${LEDGER_TEAM_TLS_PORT:-9443}:8443"]
+    volumes:
+      - ./deploy/tls/Caddyfile:/etc/caddy/Caddyfile:ro
+    secrets: [tls-fullchain.pem, tls-key.pem]
+    networks:
+      gateway:
+        ipv4_address: ${LEDGER_TEAM_GATEWAY_IP:-172.30.250.2}
+      edge: {}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /data:rw,nosuid,nodev,size=32m,uid=1000,gid=1000
+      - /config:rw,nosuid,nodev,size=32m,uid=1000,gid=1000
+    depends_on:
+      api:
+        condition: service_healthy
+secrets:
+  tls-fullchain.pem:
+    file: ${LEDGER_TEAM_TLS_CERT_FILE:?Set LEDGER_TEAM_TLS_CERT_FILE}
+  tls-key.pem:
+    file: ${LEDGER_TEAM_TLS_KEY_FILE:?Set LEDGER_TEAM_TLS_KEY_FILE}
+networks:
+  gateway:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${LEDGER_TEAM_GATEWAY_SUBNET:-172.30.250.0/29}
+  edge: {}

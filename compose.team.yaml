@@ -1,0 +1,102 @@
+name: shushu-team
+services:
+  postgres:
+    image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: ledger
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+    secrets: [postgres-password, owner-password, runtime-password]
+    volumes:
+      - team-pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/010-roles.sql:/docker-entrypoint-initdb.d/010-roles.sql:ro
+    networks: [database]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U postgres -d ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  migrate:
+    image: ${LEDGER_TEAM_IMAGE:-shushu-research:team}
+    build: .
+    command: [ledger, --settings-file, /run/secrets/migration-settings.json, init]
+    secrets: [migration-settings.json]
+    networks: [database]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    image: ${LEDGER_TEAM_IMAGE:-shushu-research:team}
+    build: .
+    command: [ledger, --team-deployment, --settings-file, /run/secrets/runtime-settings.json, serve]
+    secrets: [runtime-settings.json]
+    ports: ["127.0.0.1:${LEDGER_TEAM_PORT:-9765}:8765"]
+    volumes: ["team-data:/app/data"]
+    networks: [database, egress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  worker:
+    image: ${LEDGER_TEAM_IMAGE:-shushu-research:team}
+    build: .
+    command: [ledger, --team-deployment, --settings-file, /run/secrets/runtime-settings.json, worker]
+    secrets: [runtime-settings.json]
+    stop_grace_period: 90s
+    volumes: ["team-data:/app/data"]
+    networks: [database, egress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  maintenance:
+    profiles: [maintenance]
+    image: ${LEDGER_TEAM_MAINTENANCE_IMAGE:-shushu-research:team-maintenance}
+    build:
+      context: .
+      target: maintenance
+    entrypoint: [python, /app/scripts/backup_assets.py]
+    command: [--help]
+    secrets: [runtime-settings.json]
+    volumes: ["team-data:/app/data:ro"]
+    networks: [database]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+secrets:
+  postgres-password:
+    file: ${LEDGER_TEAM_SECRET_DIR:?Set LEDGER_TEAM_SECRET_DIR}/postgres-password
+  owner-password:
+    file: ${LEDGER_TEAM_SECRET_DIR:?Set LEDGER_TEAM_SECRET_DIR}/owner-password
+  runtime-password:
+    file: ${LEDGER_TEAM_SECRET_DIR:?Set LEDGER_TEAM_SECRET_DIR}/runtime-password
+  migration-settings.json:
+    file: ${LEDGER_TEAM_SECRET_DIR:?Set LEDGER_TEAM_SECRET_DIR}/migration-settings.json
+  runtime-settings.json:
+    file: ${LEDGER_TEAM_SECRET_DIR:?Set LEDGER_TEAM_SECRET_DIR}/runtime-settings.json
+networks:
+  database:
+    internal: true
+  egress: {}
+volumes:
+  team-pgdata:
+  team-data:

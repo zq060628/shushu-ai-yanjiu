@@ -26,7 +26,7 @@ class TurnInput(StrictModel):
     question: str = Field(min_length=1, max_length=2000)
     job_id: UUID | None = None
     candidate_id: UUID | None = None
-    page: Literal["overview", "literature", "atlas", "opportunities", "audit", "evaluations"] = "overview"
+    page: Literal["overview", "literature", "atlas", "opportunities", "audit", "evaluations", "exploration"] = "overview"
     max_usd: float = Field(default=0.1, gt=0, le=1, allow_inf_nan=False)
     form_step: int | None = Field(default=None, ge=1, le=3)
 
@@ -84,6 +84,8 @@ def history(session, project_id, actor_id, *, reconcile=True):
         .where(
             AssistantTurn.project_id == project_id,
             AssistantTurn.actor_id == actor_id,
+            or_(AssistantTurn.context["feature"].as_string().is_(None),
+                AssistantTurn.context["feature"].as_string().notin_(["scientific_exploration_v1", "scientific_exploration_agent_v1", "knowledge_gap_exploration_v1", "idea_workspace_v1", "idea_conversation_v1"])),
         )
         .order_by(AssistantTurn.created_at.desc(), AssistantTurn.id.desc())
         .limit(20)

@@ -17,6 +17,10 @@ from sqlalchemy.orm import defer
 from . import (
     accounts,
     assistant,
+    exploration,
+    exploration_agent,
+    gap_exploration,
+    idea_workspace,
     evaluation,
     idempotency,
     pilots,
@@ -129,6 +133,10 @@ def create_app(settings=None, session_factory=None):
 
     auth_limiter = member_credentials.FailureLimiter()
     app.include_router(accounts.account_routes(settings, db_session))
+    app.include_router(exploration.routes(settings, db_session, actor))
+    app.include_router(exploration_agent.routes(settings, db_session, actor))
+    app.include_router(gap_exploration.routes(settings, db_session, actor))
+    app.include_router(idea_workspace.routes(settings, db_session, actor))
 
     @app.exception_handler(member_credentials.AuthenticationLimited)
     async def authentication_limited(request: Request, error: member_credentials.AuthenticationLimited):

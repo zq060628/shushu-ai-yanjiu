@@ -13,6 +13,9 @@ from . import credentials
 from .config import Settings
 from .db import Actor, CredentialEvent, Membership, Project, create_actor, make_engine, sessions
 from .discovery import DiscoveryRunner
+from .exploration_agent import AgentRunner, reconcile_interrupted as reconcile_explorations
+from .gap_exploration import GapRunner, reconcile_interrupted as reconcile_gaps
+from .idea_workspace import ConversationRunner, reconcile_interrupted as reconcile_conversations
 from .local_worker import reconcile_interrupted_discoveries, reconcile_interrupted_runs
 from .operations import SCHEMA_REVISION, Heartbeat
 from .scheduler import FairScheduler
@@ -318,6 +321,9 @@ def main():
                 runtime.assert_owned()
                 interrupted = reconcile_interrupted_discoveries(runtime.factory)
                 legacy = reconcile_interrupted_runs(runtime.factory)
+                reconcile_explorations(runtime.factory)
+                reconcile_gaps(runtime.factory)
+                reconcile_conversations(runtime.factory)
                 print(
                     f"Interrupted discovery jobs preserved: {len(interrupted)}; legacy runs: {len(legacy)}",
                     flush=True,
@@ -328,7 +334,10 @@ def main():
 
                 runner = Runner(runtime.factory, settings, stop_requested=stop_requested)
                 discovery = DiscoveryRunner(runtime.factory, settings, stop_requested=stop_requested)
-                scheduler = FairScheduler(discovery, runner)
+                exploration_runner = AgentRunner(runtime.factory, settings, stop_requested=stop_requested)
+                gap_runner = GapRunner(runtime.factory, settings, stop_requested=stop_requested)
+                conversation_runner = ConversationRunner(runtime.factory, settings, stop_requested=stop_requested)
+                scheduler = FairScheduler(discovery, runner, exploration_runner, gap_runner, conversation_runner)
                 with Heartbeat(settings.database_url, backend_pid=runtime.backend_pid) as heartbeat:
                     while not stopping.requested:
                         runtime.assert_owned()

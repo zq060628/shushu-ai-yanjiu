@@ -53,7 +53,7 @@ const ShushuFloating = {
         const size = launcher.getBoundingClientRect();
         compactSize = size;
         compact = clamp(
-          compact || { x: v.x + 24, y: v.y + v.height - size.height - 22 },
+          compact || { x: v.x + v.width - size.width - 24, y: v.y + v.height - size.height - 22 },
           size.width,
           size.height,
           v,
@@ -63,7 +63,7 @@ const ShushuFloating = {
       if (!panel.hidden) {
         const size = panel.getBoundingClientRect(),
           button = compactSize;
-        const anchor = compact || { x: v.x + 24, y: v.y + v.height - 74 };
+        const anchor = compact || { x: v.x + v.width - button.width - 24, y: v.y + v.height - 74 };
         expanded = clamp(
           expanded || { x: anchor.x + button.width + 12, y: anchor.y + 52 - size.height },
           size.width,

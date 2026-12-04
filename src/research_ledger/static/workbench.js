@@ -178,6 +178,10 @@ function workspaceReadState(loading, retry = true) {
 function changeView(view) {
   state.navigationRevision = (state.navigationRevision || 0) + 1;
   state.view = view;
+  document.body.classList.toggle("exploration-active", ["exploration-start", "exploration-clues", "exploration"].includes(view));
+  if (typeof Exploration !== "undefined") Exploration.onView(view);
+  if (typeof IdeaWorkspace !== "undefined") IdeaWorkspace.onView(view);
+  if (typeof IdeaJourney !== "undefined") IdeaJourney.onView(view);
   document.querySelectorAll(".view").forEach((n) => (n.hidden = n.id !== view + "-view"));
   document.querySelectorAll("[data-view]").forEach((n) => {
     n.classList.toggle("active", n.dataset.view === view);
@@ -2259,6 +2263,8 @@ function renderCandidateNavigation(parent) {
     button.setAttribute("aria-controls", "candidate-reading-panel");
     tabs.append(button);
   });
+  tabs.append(action("深入探索 ↗", () => IdeaWorkspace.open(state.card.candidate)));
+  tabs.append(action("查看形成过程", () => IdeaJourney.history(state.card.candidate.id)));
   parent.append(tabs);
   return sections.find(([key]) => key === state.detailTab) || sections[3];
 }

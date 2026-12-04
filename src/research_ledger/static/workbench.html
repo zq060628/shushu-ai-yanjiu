@@ -23,6 +23,8 @@
     <link rel="stylesheet" href="/static/brand.css" />
     <link rel="stylesheet" href="/static/cover.css" />
     <link rel="stylesheet" href="/static/workspace-theme.css" />
+    <link rel="stylesheet" href="/static/exploration.css" />
+  <link rel="stylesheet" href="/static/idea-workspace.css">
   </head>
   <body class="research-app workbench-app mouse-theme">
     <svg class="cover-symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -268,6 +270,10 @@
           <button data-view="overview" class="active" aria-current="page">调研工作台</button>
           <button data-view="literature">论文与证据 <span id="paper-count">0</span></button>
           <button data-view="atlas">研究版图</button>
+          <p class="nav-caption nav-divider" aria-hidden="true">发现与探索</p>
+          <button data-view="observation">现象与疑问</button>
+          <button data-view="transfer">跨领域启发</button>
+          <button data-view="idea">点子探索</button>
           <button data-view="opportunities">候选方向 <span id="candidate-count">0</span></button>
           <p class="nav-caption nav-divider" aria-hidden="true">追溯与协作</p>
           <button data-view="audit">运行记录</button>
@@ -603,6 +609,12 @@
             </aside>
           </div>
         </section>
+        <section id="observation-view" class="view idea-entry-view" hidden><h2>现象与疑问</h2><div id="observation-host"></div></section>
+        <section id="transfer-view" class="view idea-entry-view" hidden><h2>跨领域启发</h2><div id="transfer-host"></div></section>
+        <section id="idea-view" class="view" hidden><h2>点子探索</h2><div id="idea-host"></div></section>
+        <section id="exploration-start-view" class="view exploration-page" aria-label="探索起点" hidden><h2>探索起点</h2><div id="exploration-host"></div></section>
+        <section id="exploration-clues-view" class="view exploration-page" aria-label="空白线索" hidden><h2>空白线索</h2></section>
+        <section id="exploration-view" class="view exploration-page" aria-label="科学问题探索" hidden><h2>科学问题探索</h2></section>
         <section id="literature-view" class="view" aria-label="论文与证据" hidden>
           <div class="section-head">
             <div>
@@ -729,11 +741,25 @@
           <div class="section-head">
             <div>
               <h2>运行记录</h2>
-              <p class="muted">查看实际检索、覆盖缺口与费用占用，追溯本轮协议和事件。</p>
+              <p class="muted">调研记录与探索历史分别查看，保留原始材料、版本和费用记录。</p>
             </div>
             <button id="export-investigation" class="secondary">导出本轮调研</button>
           </div>
+          <div class="audit-record-tabs" aria-label="记录类型">
+            <button id="idea-replay-history" type="button">点子探索回放</button>
+            <button id="audit-investigation-tab" type="button" aria-pressed="true">调研记录</button>
+            <button id="audit-exploration-tab" type="button" aria-pressed="false">探索记录</button>
+          </div>
           <div id="audit-content"></div>
+          <div id="exploration-history" class="exploration-page" hidden>
+            <div id="gap-history-list"></div>
+            <details id="legacy-history-panel" class="ex-panel">
+              <summary>此前版本的探索记录</summary>
+              <p class="ex-note">保留此前的探索版本及候选保存入口，按需载入。</p>
+              <button id="load-legacy-history" type="button" class="secondary">查看此前记录</button>
+              <div id="legacy-exploration-host"></div>
+            </details>
+          </div>
         </section>
       </section>
       <footer>
@@ -873,5 +899,12 @@
     <script src="/static/assistant-guide.js" defer></script>
     <script src="/static/assistant-floating.js" defer></script>
     <script src="/static/assistant.js" defer></script>
+    <script src="/static/exploration-agent.js" defer></script>
+  <script src="/static/gap-evidence.js" defer></script>
+  <script src="/static/gap-controls.js" defer></script>
+  <script src="/static/gap-flow.js" defer></script>
+    <script src="/static/gap-exploration.js" defer></script>
+  <script src="/static/idea-workspace.js" defer></script>
+  <script src="/static/idea-journey.js" defer></script>
   </body>
 </html>

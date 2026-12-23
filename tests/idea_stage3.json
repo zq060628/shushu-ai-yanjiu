@@ -1,0 +1,151 @@
+{
+  "origin": "§11.7 I4、B7，分拣草稿演示。论文编号与回执为隔离测试替身。",
+  "diagnosis": {
+    "summary": "三组分母已核实。需要区分来料组成变化和定位环节退化对报警的影响。",
+    "observations": [],
+    "paper_facts": [
+      {
+        "dimension": "conditions",
+        "statement": "小、中、大三种尺寸各做了 720 次抓放。",
+        "passage_ids": [
+          "S1.P1"
+        ]
+      },
+      {
+        "dimension": "finding",
+        "statement": "三组失败次数分别为 27、42、56。",
+        "passage_ids": [
+          "S1.P1"
+        ]
+      },
+      {
+        "dimension": "finding",
+        "statement": "大件失败多出现于放置环节，作者提到放置间隙很小。",
+        "passage_ids": [
+          "S1.P2"
+        ]
+      }
+    ],
+    "clues": [
+      {
+        "key": "C1",
+        "title": "何时应把分拣失败率上升视为定位模型退化",
+        "known": "三类物体的抓放失败率不同，大件放置失败还涉及机械间隙。",
+        "unknown": "按尺寸和失败环节报警能否减少误报，同时及时检出真正的定位退化？",
+        "basis": "bounded_inference",
+        "reasoning": "改变尺寸构成即可改变总体失败率。需要区分分层带来的收益与仅排除机械故障带来的收益。",
+        "value": "决定是否值得增加分层监测，以及何时启动一次模型更新评估。",
+        "source_ids": [
+          "D31"
+        ],
+        "conditions": [
+          {
+            "question": "原文能否还原各尺寸的抓放失败率？",
+            "blocking": true,
+            "status": "verified",
+            "reason": "正文提供各组尝试次数和失败数。",
+            "source_ids": [
+              "D31"
+            ]
+          },
+          {
+            "question": "是否已有研究比较这几种报警规则？",
+            "blocking": false,
+            "status": "unknown",
+            "reason": "指定论文的计数不能回答新颖性，仍须独立反查。",
+            "source_ids": []
+          }
+        ],
+        "status": "ready"
+      }
+    ],
+    "next_action": {
+      "action": "finish",
+      "reason": "计数可重算，已能提出带对照的仿真问题。",
+      "target_gap": "报警是否需要按尺寸分层"
+    },
+    "clue_key": null,
+    "condition_index": null,
+    "conflicts": []
+  },
+  "draft": {
+    "result": {
+      "summary": "用三个报警规则分开核对失败环节和尺寸构成的影响。",
+      "observations": [
+        {
+          "passage_id": "S1.P1",
+          "observation": "三组分母相同，失败次数随尺寸不同而变化。"
+        },
+        {
+          "passage_id": "S1.P2",
+          "observation": "大件的放置故障说明总失败不能直接归到定位模型。"
+        }
+      ],
+      "branches": [
+        {
+          "route": "boundary",
+          "derivation": "构成变化可以抬高总失败率，放置失败也会混入总数。先分离失败环节，再看按尺寸控制是否有额外收益。",
+          "changed_assumption": "放弃总失败率上升即可触发定位模型更新的假设。",
+          "new_knowledge": "明确何种来料变化下，仅分环节报警已经足够，何时还需要按尺寸分层。",
+          "node": {
+            "question": "在来料尺寸构成变化时，按尺寸标准化定位失败率能否在保持检出能力的条件下减少误报？",
+            "significance": "判断是否值得增加分层监测，减少无必要的模型更新。",
+            "source_ids": [
+              "D31"
+            ],
+            "assumption": "仿真能分别记录尺寸、定位失败和放置失败，并能标记定位偏移发生的时刻。",
+            "population": "仿真回放中的小、中、大三组来料",
+            "setting": "固定设备与分拣规则，分别改变尺寸组成和定位偏移。",
+            "gap_type": "evaluation_gap",
+            "hypotheses": [
+              {
+                "explanation": "同一定位环节的各尺寸基线失败率不同，尺寸构成变化仍能触发错误报警。",
+                "prediction": "在检出能力相近时，构成变化下 C 的误报率低于 B，构成固定时差异缩小。",
+                "falsification": "确认各尺寸基线有差异且估计足够精确后，构成变化下 C 对 B 仍无实质改善。"
+              },
+              {
+                "explanation": "误报主要来自总失败混入放置故障，只需识别失败环节即可。",
+                "prediction": "B 相比 A 明显少误报，C 与 B 在事先约定的等效范围内。",
+                "falsification": "隔离放置故障并匹配检出能力后，C 仍在构成变化下稳定优于 B。"
+              }
+            ],
+            "experiment": {
+              "intervention": "构造尺寸组成固定或变化、定位正常或注入偏移的四类回放，对同一日志离线应用三个报警规则。",
+              "control": "A 看总抓放失败率，B 看总体定位失败率，C 用固定参考权重汇总分尺寸定位失败率。固定观察窗和设备，在独立校准流上确定阈值。",
+              "measurement": "按独立回放汇总正常期报警窗口占比、偏移后约定期限内检出率和首次检出延迟，未检出单列。",
+              "interpretation": "在检出率和延迟都满足预定要求时比较误报。只改善 A 到 B 支持环节解释，B 到 C 还有改善支持分层收益。两者可并存，精度不足保留未定。",
+              "confound": "稀有尺寸样本过少、定位标签误差和阈值过于保守都可能改变误报率。"
+            },
+            "unknowns": [
+              "仿真能否可靠标明失败环节",
+              "检出要求、等效界值和参考权重尚待确定",
+              "尚未反查相同条件的报警研究"
+            ]
+          }
+        }
+      ],
+      "comparisons": []
+    },
+    "checks": [
+      {
+        "branch_index": 0,
+        "locations": [
+          "方法",
+          "场景"
+        ],
+        "overturning_evidence": "若同类分拣研究已在构成变化和可识别的定位退化下，比较分环节与再按尺寸调整的报警，报告同等检出条件下的误报和延迟，则原主张需要撤回或收窄。",
+        "counter_queries": [
+          "subpopulation shift performance monitoring",
+          "robotic sorting fault detection false alarms"
+        ],
+        "feasibility": "unknown",
+        "feasibility_reason": "用户接受仿真，尚未核实可用的分环节标签和模拟器。",
+        "outcomes": [
+          "同等检出时 C 误报率低于 B",
+          "同等检出时 C 与 B 的误报率等效"
+        ]
+      }
+    ],
+    "stop_reason": ""
+  }
+}

@@ -29,11 +29,13 @@ from . import (
     request_fences,
     request_receipts,
     source_config,
+    yila_mcp,
     work_relations,
 )
 from . import (
     credentials as member_credentials,
 )
+from .acquisition import Acquisition
 from .call_history import CallDetail, CallPage, call_detail, call_page
 from .catalog_pagination import CatalogDirectory, CatalogPage, CatalogSource, catalog_directory, catalog_page
 from .config import Settings
@@ -58,12 +60,12 @@ from .discovery_resume import plan as discovery_resume_plan
 from .discovery_resume import resume as resume_discovery
 from .discovery_schemas import ComparisonSelection, DiscoveryInput
 from .document_catalog import DocumentCatalogEntry, document_catalog
-from .document_reparse import ReparseInput, reparse_source
+from .document_reparse import ReparseInput, read_snapshot, reparse_source
 from .experiment_revision import ExperimentRevision, revise_experiment
 from .handoff import handoff_bundle
 from .ledger_updates import LedgerDecision, decide
 from .material_followup import MaterialComparisonPlan, comparison_plan
-from .model_config import ModelSettingsInput, public_status, save_config
+from .model_config import ModelKeyInput, ModelSettingsInput, public_status, refresh_models, save_config, select_profile
 from .operations import readiness
 from .schemas import (
     CandidateInput,
@@ -137,6 +139,7 @@ def create_app(settings=None, session_factory=None):
     app.include_router(exploration_agent.routes(settings, db_session, actor))
     app.include_router(gap_exploration.routes(settings, db_session, actor))
     app.include_router(idea_workspace.routes(settings, db_session, actor))
+    app.include_router(yila_mcp.routes(settings, db_session, actor))
 
     @app.exception_handler(member_credentials.AuthenticationLimited)
     async def authentication_limited(request: Request, error: member_credentials.AuthenticationLimited):
@@ -241,7 +244,7 @@ def create_app(settings=None, session_factory=None):
         if not request.url.path.startswith(("/docs", "/redoc")):
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+                "connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
             )
         return response
 
@@ -597,14 +600,30 @@ def create_app(settings=None, session_factory=None):
     @app.get("/api/projects/{project_id}/model-settings", response_model=dict)
     def model_status(project_id: str, user=Depends(actor), session=Depends(db_session)):
         member = require_member(session, project_id, user.id)
-        return {**public_status(settings, project_id), "can_configure": member.role == "owner"}
+        owner = member.role == "owner"
+        return {**public_status(settings, project_id, session, include_profiles=owner), "can_configure": owner}
 
     @app.put("/api/projects/{project_id}/model-settings", response_model=dict)
     def model_save(
-        project_id: str, data: ModelSettingsInput, user=Depends(actor), session=Depends(db_session)
+        project_id: str, data: ModelSettingsInput | ModelKeyInput, user=Depends(actor), session=Depends(db_session)
     ):
         require_member(session, project_id, user.id, owner=True)
-        return save_config(settings, project_id, data)
+        return {**save_config(settings, project_id, data, session), "can_configure": True}
+
+    @app.post("/api/projects/{project_id}/model-settings/profiles/{connection}/refresh", response_model=dict)
+    def model_refresh(project_id: str, connection: str, user=Depends(actor), session=Depends(db_session)):
+        require_member(session, project_id, user.id, owner=True)
+        return {**refresh_models(settings, project_id, connection, session), "can_configure": True}
+
+    @app.put("/api/projects/{project_id}/model-settings/profiles/{profile_id}", response_model=dict)
+    def model_activate(project_id: str, profile_id: str, user=Depends(actor), session=Depends(db_session)):
+        require_member(session, project_id, user.id, owner=True)
+        return {**select_profile(settings, project_id, profile_id, session), "can_configure": True}
+
+    @app.delete("/api/projects/{project_id}/model-settings/profiles/{profile_id}", response_model=dict)
+    def model_remove(project_id: str, profile_id: str, user=Depends(actor), session=Depends(db_session)):
+        require_member(session, project_id, user.id, owner=True)
+        return {**select_profile(settings, project_id, profile_id, session, remove=True), "can_configure": True}
 
     @app.get("/api/projects/{project_id}/source-settings", response_model=dict)
     def source_status(project_id: str, user=Depends(actor), session=Depends(db_session)):
@@ -626,7 +645,7 @@ def create_app(settings=None, session_factory=None):
         require_member(session, project_id, user.id, owner=True)
         project = session.get(Project, project_id)
         project.name = data.name
-        project.config = data.model_dump(exclude={"name"})
+        project.config = {**project.config, **data.model_dump(exclude={"name"}, exclude_unset=True)}
         session.commit()
         return row_dict(project)
 
@@ -992,6 +1011,7 @@ def create_app(settings=None, session_factory=None):
         page_size: Annotated[int, Query(ge=1, le=100)] = 30,
         q: Annotated[str, Query(max_length=200)] = "",
         source: CatalogSource = "all",
+        grouped: bool = False,
         discovery_id: str | None = None,
         expected_revision: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
         user=Depends(actor),
@@ -1005,6 +1025,7 @@ def create_app(settings=None, session_factory=None):
             page_size=page_size,
             q=q,
             source=source,
+            grouped=grouped,
             discovery_id=discovery_id,
             expected_revision=expected_revision,
         )
@@ -1064,6 +1085,36 @@ def create_app(settings=None, session_factory=None):
             raise DomainError("document_not_found", 404)
         return row_dict(doc)
 
+    @app.post("/api/projects/{project_id}/documents/{document_id}/pdf")
+    def document_pdf(
+        project_id: str, document_id: str, online: bool = False, user=Depends(actor), session=Depends(db_session)
+    ):
+        require_member(session, project_id, user.id, write=online)
+        doc = session.get(Document, document_id)
+        if doc is None or doc.project_id != project_id:
+            raise DomainError("document_not_found", 404)
+        if online:
+            if not session.get(Project, project_id).config.get("allow_external_queries"):
+                raise DomainError("external_queries_disabled_for_project", 403)
+            if doc.content.get("kind") not in {"paper", "technical_report"}:
+                raise DomainError("pdf_unavailable", 404)
+            result, raw = Acquisition(source_config.for_project(settings, project_id)).paper(doc, preview=True)
+            if result.status == "source_identity_conflict":
+                raise DomainError(result.status, 409)
+            if raw is None:
+                if result.status in {"no_public_copy", "not_pdf", "document_size_limit"}:
+                    raise DomainError(result.status, 422)
+                raise DomainError("pdf_unavailable", 502)
+        else:
+            provenance = doc.content.get("provenance", {})
+            sha = provenance.get("raw_sha256")
+            if not isinstance(sha, str) or not doc.version.startswith("body:" + sha[:32] + ":"):
+                raise DomainError("raw_snapshot_unavailable", 409)
+            raw = read_snapshot(settings, provenance)
+        if not raw.startswith(b"%PDF-"):
+            raise DomainError("pdf_unavailable", 422)
+        return Response(raw, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="original.pdf"'})
+
     @app.post("/api/projects/{project_id}/documents/{document_id}/reparse", response_model=dict)
     def document_reparse(
         project_id: str,
@@ -1105,7 +1156,8 @@ def create_app(settings=None, session_factory=None):
         require_member(session, project_id, user.id, write=True)
         return row_dict(
             review_comparison(
-                session, project_id, candidate_id, user.id, data.expected_candidate_version, data.comparison
+                session, project_id, candidate_id, user.id, data.expected_candidate_version, data.comparison,
+                verification=data.verification,
             )
         )
 

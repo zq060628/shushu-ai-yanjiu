@@ -6,7 +6,8 @@ import json
 import re
 import socket
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from itertools import chain
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from httpcore._backends.sync import SyncBackend
@@ -16,6 +17,7 @@ from .citation_sources import semantic_citations
 from .db import digest, now
 from .html_text import PageText
 from .model import chat_client
+from .paper_sources import alternate_links, known_links, openalex_pdfs, paper_ids
 from .pdf_extract import MAX_PDF_BYTES, extract_pdf
 from .providers import SearchResult, acquisition_error, reconstruct_abstract
 from .repository_files import repository_file_kind
@@ -159,7 +161,7 @@ def parse_content(raw, content_type, url, text_limit=None):
         truncated = parsed["truncated"]
         navigation = parsed["navigation"]
         coverage.update(parsed["coverage"])
-        parser = "pypdf/7+coverage-v1+bookmarks-v1"
+        parser = "pypdfium2/5+coverage-v1" if parsed["parser"] == "pdfium" else "pypdf/7+coverage-v1+bookmarks-v1"
     else:
         if not any(t in content_type for t in ["text/", "html", "xml", "json"]):
             raise ValueError("unsupported_content_type")
@@ -215,7 +217,8 @@ def parsed_document(source, raw, ctype, url, audit, text_limit=None):
         text_kind="full_text",
         version="body:"
         + audit["raw_sha256"][:32]
-        + (":parse-v5" if metadata["parser"].startswith("pypdf/7") else
+        + (":parse-v6" if metadata["parser"].startswith("pypdfium2/") else
+           ":parse-v5" if metadata["parser"].startswith("pypdf/7") else
            ":parse-v4" if metadata["parser"].startswith("html") else ":parse-v3")
         + (f":read-{metadata['text_limit']}" if metadata["text_limit"] != 200000 else ""),
         segments=segments,
@@ -230,7 +233,7 @@ class Acquisition:
     def __init__(self, settings, transport=None):
         self.settings, self.transport = settings, transport
 
-    def fetch(self, url, headers=None):
+    def fetch(self, url, headers=None, *, snapshot=True):
         # Resolve once, validate, and pin the validated address for the connection.
         # Redirects are recorded, never silently followed.
         destination = None if self.transport is not None else resolve_public(url)
@@ -258,6 +261,8 @@ class Acquisition:
                     raw.extend(block)
                     if len(raw) > MAX_BYTES:
                         raise ValueError("document_size_limit")
+        if not snapshot:
+            return bytes(raw), ctype, {"http_status": 200}
         sha = store_snapshot(self.settings.snapshot_dir, raw)
         audit = {"http_status": 200, "raw_sha256": sha, "retrieved_at": now(), "bytes": len(raw)}
         if destination is not None:
@@ -271,46 +276,91 @@ class Acquisition:
 
     def full_text(self, document):
         source = document.content if hasattr(document, "content") else document
-        url = source.get("full_text_url") or source.get("url")
+        if source.get("kind") in {"paper", "technical_report"}:
+            result, _ = self.paper(document)
+            return result
+        return self._read_source(source, source.get("full_text_url") or source.get("url"))[0]
+
+    def paper(self, document, *, preview=False, lookup_alternates=True):
+        """Resolve one work, using the same validated PDF path for preview and research."""
+        source = dict(getattr(document, "content", document))
+        source["external_id"] = getattr(document, "external_id", source.get("external_id", ""))
+        check = identifier_audit(source, source["external_id"])
+        if check["status"] == "conflict":
+            return SearchResult("source_identity_conflict", details={"identity_check": check, "request_sent": False}), None
+        attempts, visited = [], set()
+        result = SearchResult("no_public_copy", details={"request_sent": False})
+        _, aid = paper_ids(source)
+        urls = chain(known_links(source), alternate_links(self, source, attempts) if lookup_alternates else ())
+        if not preview and aid:
+            urls = chain(urls, ["https://arxiv.org/html/" + aid])
+        if not preview and source.get("url") and not aid:
+            urls = chain(urls, [source["url"]])
+        for url in urls:
+            # Resolve and pin every new destination separately. Never forward provider credentials.
+            for _ in range(6):
+                if not url or url in visited:
+                    break
+                visited.add(url)
+                parsed = urlsplit(url)
+                if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                    attempts.append({"status": "public_https_url_required"})
+                    break
+                target = {**source, "full_text_url": url}
+                if identifier_audit(target, source["external_id"])["status"] == "conflict":
+                    attempts.append({"status": "source_identity_conflict"})
+                    break
+                result, raw = self._read_source(target, url, preview=preview)
+                details = result.details
+                attempts.append({"host": parsed.hostname, "status": result.status,
+                                 "http_status": details.get("http_status")})
+                if result.status == "succeeded":
+                    details["source_attempts"] = attempts
+                    return result, raw
+                location = details.pop("location", None)
+                if details.get("http_status") not in {301, 302, 303, 307, 308} or not location:
+                    break
+                url = urljoin(url, location)
+        result.details["source_attempts"] = attempts
+        return result, None
+
+    def _read_source(self, source, url, *, preview=False):
         details = {"source": "full_text", "url": str(url)}
-        identity = identifier_audit(source, getattr(document, "external_id", None))
-        if identity["status"] == "conflict":
-            return SearchResult(
-                "source_identity_conflict",
-                details={**details, "identity_check": identity, "request_sent": False},
-            )
         try:
-            raw, ctype, audit = self.fetch(url)
+            raw, ctype, audit = self.fetch(url, snapshot=False)
             details.update(audit)
             if audit["http_status"] != 200:
-                return SearchResult(
-                    "rate_limited" if audit["http_status"] == 429 else "http_error", details=details
-                )
-            document, metadata = parsed_document(source, raw, ctype, url, audit)
+                code = "rate_limited" if audit["http_status"] == 429 else "http_error"
+                return SearchResult(code, details=details), None
+            pdf = raw.startswith(b"%PDF-")
+            if preview:
+                if not pdf:
+                    return SearchResult("not_pdf", details=details), None
+                return SearchResult("succeeded", details=details), raw
+            if not pdf and source.get("kind") in {"paper", "technical_report"}:
+                # A DOI landing page, login screen or abstract must never become full-text evidence.
+                if "html" not in ctype.lower() or not re.search(rb"<article\b", raw, re.I) or not re.search(
+                    r"<h[2-6]\b[^>]*>.{0,140}?(?:method|result|experiment|discussion|conclusion|方法|结果|结论)",
+                    raw.decode("utf-8", errors="replace"), re.I
+                ):
+                    return SearchResult("not_full_text", details=details), None
+            audit.update(raw_sha256=store_snapshot(self.settings.snapshot_dir, raw), retrieved_at=now(), bytes=len(raw))
+            details.update(audit)
+            doc, metadata = parsed_document(source, raw, ctype, url, audit, MAX_STORED_TEXT if pdf else None)
             details.update(metadata)
-            return SearchResult("succeeded", [document], details)
+            return SearchResult("succeeded", [doc], details), None
         except ImportError:
-            return SearchResult("parser_not_installed", details=details)
+            return SearchResult("parser_not_installed", details=details), None
         except (ValueError, OSError, PyPdfError) as e:
             safe = {
-                "public_https_url_required",
-                "non_public_address",
-                "encrypted_pdf",
-                "page_limit_exceeded",
-                "pdf_limits_unavailable",
-                "pdf_parse_failed",
-                "pdf_parse_timeout",
-                "pdf_parser_busy",
-                "pdf_result_size_limit",
-                "snapshot_hash_mismatch",
-                "unexpected_snapshot_entry",
-                "unsupported_content_type",
-                "no_extractable_text_ocr_required",
-                "document_size_limit",
+                "public_https_url_required", "non_public_address", "encrypted_pdf", "page_limit_exceeded",
+                "pdf_limits_unavailable", "pdf_parse_failed", "pdf_parse_timeout", "pdf_parser_busy",
+                "pdf_result_size_limit", "snapshot_hash_mismatch", "unexpected_snapshot_entry",
+                "unsupported_content_type", "no_extractable_text_ocr_required", "document_size_limit",
             }
-            return SearchResult(str(e) if str(e) in safe else "parse_failed", details=details)
+            return SearchResult(str(e) if str(e) in safe else "parse_failed", details=details), None
         except httpx.HTTPError:
-            return SearchResult("network_error", details=details)
+            return SearchResult("network_error", details=details), None
 
     def repository(self, document, part):
         source = document.content
@@ -450,6 +500,8 @@ class Acquisition:
                         license_note="OpenAlex metadata; publisher rights apply",
                         provenance={
                             "source": "openalex",
+                            **({"is_retracted": item["is_retracted"]} if "is_retracted" in item else {}),
+                            "open_access_urls": openalex_pdfs(item),
                             "citation_seed": external_id,
                             "citation_direction": direction,
                             "retrieved_at": now(),

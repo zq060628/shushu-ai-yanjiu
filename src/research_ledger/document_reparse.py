@@ -17,6 +17,21 @@ class ReparseInput(StrictModel):
     max_text_characters: Literal[200000, 500000] | None = None
 
 
+def read_snapshot(settings, provenance):
+    sha = provenance.get("raw_sha256", "")
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
+        raise DomainError("raw_snapshot_unavailable", 409)
+    path = Path(settings.snapshot_dir) / (sha + ".bin")
+    if path.is_symlink() or not path.is_file():
+        raise DomainError("raw_snapshot_unavailable", 409)
+    if path.stat().st_size > MAX_BYTES:
+        raise DomainError("document_size_limit", 422)
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise DomainError("raw_snapshot_integrity_failed", 409)
+    return raw
+
+
 def reparse_source(session, settings, project_id, actor_id, document_id, data=None):
     require_member(session, project_id, actor_id, write=True)
     source = session.get(Document, document_id)
@@ -29,17 +44,7 @@ def reparse_source(session, settings, project_id, actor_id, document_id, data=No
     text_limit = (data.max_text_characters if data else None) or previous_limit
     if text_limit < previous_limit:
         raise DomainError("cannot_reduce_saved_reading_limit", 409)
-    sha = provenance.get("raw_sha256", "")
-    if not re.fullmatch(r"[a-f0-9]{64}", sha):
-        raise DomainError("raw_snapshot_unavailable", 409)
-    path = Path(settings.snapshot_dir) / (sha + ".bin")
-    if not path.is_file():
-        raise DomainError("raw_snapshot_unavailable", 409)
-    if path.stat().st_size > MAX_BYTES:
-        raise DomainError("document_size_limit", 422)
-    raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != sha:
-        raise DomainError("raw_snapshot_integrity_failed", 409)
+    raw = read_snapshot(settings, provenance)
     if raw.startswith(b"%PDF-"):
         content_type = "application/pdf"
     elif provenance.get("parser", "").startswith("html-text/") and re.search(

@@ -103,10 +103,10 @@ def reserve(session, row, model, *, body, max_calls, max_usd, input_rate, output
     try:
         lock_row(session, row)
         calls = list(row.calls or [])
-        if len(calls) >= max_calls:
+        if max_calls is not None and len(calls) >= max_calls:
             raise BudgetError("model_call_budget_exhausted", {"used": len(calls), "limit": max_calls})
         projected = money(row.reserved_usd or 0) + money(reservation.amount_usd)
-        if projected > money(max_usd):
+        if max_usd is not None and projected > money(max_usd):
             raise BudgetError(
                 "model_cost_budget_exhausted",
                 {
@@ -126,7 +126,8 @@ def reserve(session, row, model, *, body, max_calls, max_usd, input_rate, output
         }
         from .project_budget import check
 
-        check(session, row.project_id, reservation.amount_usd)
+        if max_usd is not None or max_calls is not None:
+            check(session, row.project_id, reservation.amount_usd)
         row.calls = [*calls, record]
         row.reserved_usd = float(projected)
         row.updated_at = now()

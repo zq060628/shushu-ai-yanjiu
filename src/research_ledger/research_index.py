@@ -1,12 +1,48 @@
 """Deterministic work identity, lexical retrieval and evidence excerpts."""
 
+import json
 import math
 import re
 import unicodedata
 from collections import Counter
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .source_identity import identifier_audit
+from .source_identity import explicit_identifier, identifier_audit
+
+JOURNAL_METRICS = json.loads(Path(__file__).with_name("journal_metrics.json").read_text(encoding="utf8"))
+
+
+def citation_fields(content):
+    """Keep the journal metric's reporting year separate from the paper's publication year."""
+    meta = content.get("provenance", {})
+    year = str(content.get("published_on") or meta.get("year") or "")[:4]
+    doi = content.get("doi")
+    identity = explicit_identifier(doi or content.get("url"))
+    if identity and identity[0] == "doi":
+        doi = identity[1]
+    venue = meta.get("venue") or JOURNAL_METRICS["venue_by_doi"].get(doi)
+    kind = meta.get("publication_type")
+    if not kind and (meta.get("source") == "arxiv" or (doi or "").lower().startswith("10.48550/arxiv.")
+                     or content.get("arxiv_id") and not venue):
+        kind = "preprint"
+    fields = dict(year=int(year) if year.isdigit() else None, doi=doi, venue=venue, publication_type=kind,
+                  impact_factor=None, impact_factor_year=None, impact_factor_source=None)
+    if kind in {"preprint", "conference-paper", "conference-abstract", "dissertation", "book", "book-chapter"}:
+        fields["impact_factor_applicable"] = False
+        return fields
+    metric = JOURNAL_METRICS["journals"].get(venue)
+    if metric:
+        fields.update(impact_factor=metric["impact_factor"], impact_factor_year=JOURNAL_METRICS["year"],
+                      impact_factor_source=metric["source"])
+    else:
+        for label in meta.get("quality_labels") or []:
+            match = re.fullmatch(r"IF\s+(\d+(?:\.\d+)?)", label)
+            if match:
+                fields.update(impact_factor=float(match[1]), impact_factor_source=meta.get("source"))
+                break
+    return fields
+
 
 STOP = {
     "and",
@@ -82,7 +118,11 @@ def identifiers(doc):
             ids.add("arxiv:" + re.sub(r"v\d+$", "", doi[len("10.48550/arxiv.") :]))
     aid = c.get("arxiv_id") or (doc.external_id[6:] if doc.external_id.startswith("arxiv:") else "")
     if aid:
-        ids.add("arxiv:" + re.sub(r"v\d+$", "", aid))
+        ids.add("arxiv:" + re.sub(r"v\d+$", "", aid).casefold())
+    for url in (c.get("url"), c.get("full_text_url")):
+        identity = explicit_identifier(url)
+        if identity and identity[0] == "arxiv":
+            ids.add("arxiv:" + identity[1])
     ids.add("id:" + doc.external_id)
     # Titles alone cannot establish identity: suppressing a namesake loses evidence.
     # Cross-source grouping requires a shared DOI, arXiv ID or provider identifier.
@@ -287,6 +327,8 @@ def select_analysis_materials(docs, query, limit, *, diversify=True, reviewed_re
                 deferred.append(record)
         later = {record["document_id"] for record in deferred}
         ordered = [doc for doc in ranked if doc.id not in later] + [doc for doc in ranked if doc.id in later]
+    if diversify:
+        ordered = sorted(ordered, key=lambda doc: doc.content.get("text_kind") != "full_text")
     chosen = ordered[:limit]
     return (
         chosen,
@@ -313,10 +355,20 @@ def excerpts(doc, question, limit=18000):
         return [{"start": 0, "end": len(doc.text), "text": doc.text}]
     terms = set(tokens(question))
     windows = [(i, doc.text[i : i + 3000]) for i in range(0, len(doc.text), 3000)]
+    # Titles and bibliographies repeat topic terms. Reserve space for the paper's
+    # own reported comparisons, especially for short, cross-language questions.
+    results = re.compile(r"\b(?:fig(?:ure)?\.?|table)\s+(?:\d+|[ivx]+)\b|[图表]\s*\d+", re.I)
+    ratios = re.compile(r"(?<![\d./])\d+\s*/\s*\d+(?![\d/]|\.\d)")
+    requested = {re.sub(r"\s", "", m) for m in ratios.findall(question)}
+    references = re.search(r"(?im)^\s*(?:R\s*EFERENCES|参考文献)\s*$", doc.text)
     scores = [
         (
             len(terms & set(tokens(text)))
-            + (2 if any(w in text.lower() for w in ["limitation", "conclusion", "experiment"]) else 0),
+            + (2 if any(w in text.lower() for w in ["limitation", "conclusion", "experiment"]) else 0)
+            + min(4, len(results.findall(text)))
+            + (4 * len(requested & {re.sub(r"\s", "", m) for m in ratios.findall(text)}) if requested else 0)
+            + (2 if re.search(r"(?im)^.{0,12}(?:(?:simulation|experimental|numerical)\s+)?results\b|实验结果|仿真结果", text) else 0)
+            - (6 if references and i >= references.start() else 0),
             i,
             text,
         )

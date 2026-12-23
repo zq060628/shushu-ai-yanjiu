@@ -67,8 +67,23 @@ def summarize(attempts):
     }
 
 
+def candidate_attempts(job, candidate_id):
+    """Resolve explicit reuse links; unrelated discovery hits never count as countersearch."""
+    stage = "counter:" + candidate_id
+    actual = [a for a in job.attempts if a.get("stage") == stage]
+    reused = {}
+    for ref in job.result.get("search_reuse", []):
+        if ref["stage"] != stage:
+            continue
+        index = ref["attempt_index"]
+        source = job.attempts[index]
+        if source.get("search_key") == ref["search_key"] and source["stage"] != stage:
+            reused[index] = source
+    return [*actual, *reused.values()], list(reused)
+
+
 def counter_obligations(job, item, compared_document_ids):
-    attempts = [a for a in job.attempts if a.get("stage") == "counter:" + item["candidate_id"]]
+    attempts, reused = candidate_attempts(job, item["candidate_id"])
     obligations = {
         "targeted_prior_art": summarize(
             [a for a in attempts if a["source"] in {"local", "openalex", "arxiv", "semantic_scholar", "web"}]
@@ -117,6 +132,7 @@ def counter_obligations(job, item, compared_document_ids):
     }
     return {
         "obligations": obligations,
+        "reused_attempt_indices": reused,
         "all_operations_completed": all(o["status"] == "completed_bounded" for o in obligations.values()),
         "novelty_certified": False,
         "interpretation_version": COUNTER_COVERAGE_VERSION,
@@ -140,5 +156,5 @@ def counter_obligations(job, item, compared_document_ids):
             )
             else {}
         ),
-        "note": "Only candidate-specific attempts count here; general discovery citations do not automatically discharge candidate countersearch.",
+        "note": "Candidate-specific searches include explicitly linked identical requests. Reuse is not another physical request.",
     }

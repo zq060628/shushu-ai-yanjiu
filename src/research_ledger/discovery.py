@@ -14,13 +14,13 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 from sqlalchemy import select, update
 
-from . import budget
+from . import budget, idea_verification as verification
 from . import idempotency as _idempotency
 from .acquisition import Acquisition
 from .candidate_identity import candidate_identity
 from .citation_sources import citation_seed
 from .counter_materials import comparison_material_scope
-from .counter_obligations import attempt_has_gap, counter_obligations
+from .counter_obligations import attempt_has_gap, candidate_attempts, counter_obligations
 from .dataset_sources import reference_catalog, reference_check
 from .db import Candidate, Comparison, DiscoveryJob, Document, LedgerEvent, Project, digest, now
 from .discovery_read_views import discovery_records_view
@@ -40,7 +40,7 @@ from .document_coverage import reading_scope
 from .execution_contract import ContractError, check_contract, make_contract
 from .experiment_review import experiment_design_fingerprint, preserve_prerequisites
 from .intake import model_context
-from .local_query import QueryError, query_error_details, search_local
+from .paper_search import local_results, protocol_for, search_key
 from .material_followup import freeze_selection, validate_selection_snapshot
 from .model import (
     CATALOG_COMPARISON_INSTRUCTION,
@@ -67,13 +67,14 @@ from .research_index import (
     rank_documents,
     representatives,
     saved_full_text_versions,
+    work_groups,
     select_analysis_materials,
     title_key,
 )
 from .research_map import IMPLEMENTATIONS, freeze_map, inspect_map
 from .schemas import CandidateInput, EvidenceInput, PairwiseComparison, Protocol, SemanticScholarCursor
 from .scope_screening import date_bounds, screen_documents
-from .segmented_reading import ReadingAdmissionError, compare_segmented, observed_reading_scope
+from .segmented_reading import ReadingAdmissionError, compare_segmented, observed_reading_scope, segment_windows
 from .services import (
     DomainError,
     add_evidence,
@@ -92,7 +93,7 @@ from .structured_json import (
 from .work_relations import current_relations
 
 
-def enqueue_discovery(session, settings, project_id, actor_id, request, resource_id=None, idempotency=None):
+def enqueue_discovery(session, settings, project_id, actor_id, request, resource_id=None, idempotency=None, *, verification_plan=None):
     from .intake import intake_snapshot
 
     project = session.get(Project, project_id)
@@ -115,19 +116,22 @@ def enqueue_discovery(session, settings, project_id, actor_id, request, resource
             material_snapshot = freeze_selection(
                 session, project_id, candidate, request.comparison_selection, request.comparison_reading
             )
-            if material_snapshot["minimum_model_calls"] > request.max_model_calls:
+            prior = session.get(DiscoveryJob, request.comparison_selection.source_job_id)
+            if prior.result.get("verification_frame") and prior.result["recheck_snapshot"]["content_hash"] == snapshot["content_hash"]:
+                verification_plan = {**prior.result["verification"], "frame": prior.result["verification_frame"]}
+            if request.max_model_calls is not None and material_snapshot["minimum_model_calls"] > request.max_model_calls:
                 raise DomainError("comparison_selection_call_limit_insufficient", 409)
     if (
         any(s != "local" for s in request.sources) or request.fetch_local_full_text
     ) and not project.config.get("allow_external_queries"):
         raise DomainError("external_queries_disabled_for_project", 409)
     if request.mode == "discover":
-        if not public_status(settings, project_id)["configured"]:
+        if not public_status(settings, project_id, session)["configured"]:
             raise DomainError("model_not_configured", 409)
         if not project.config.get("allow_model_egress"):
             raise DomainError("model_egress_disabled_for_project", 409)
     try:
-        execution_contract = make_contract(settings, project_id, request, intake)
+        execution_contract = make_contract(settings, project_id, request, intake, session=session)
     except (OSError, ValueError, TypeError) as error:
         raise DomainError("execution_configuration_unavailable", 409) from error
     job = DiscoveryJob(
@@ -140,6 +144,7 @@ def enqueue_discovery(session, settings, project_id, actor_id, request, resource
             "execution_contract": execution_contract,
             "work_relations": current_relations(session, project_id),
             **({"recheck_snapshot": snapshot} if snapshot else {}),
+            **({"verification": verification_plan} if verification_plan else {}),
             **({"comparison_selection_snapshot": material_snapshot} if material_snapshot else {}),
         },
     )
@@ -234,7 +239,7 @@ class DiscoveryRunner:
                 self.request = DiscoveryInput.model_validate(job.request)
                 source_settings = sources_for_project(self.settings, job.project_id)
                 self.model_settings = (
-                    for_project(self.settings, job.project_id)
+                    for_project(self.settings, job.project_id, session)
                     if self.request.mode == "discover"
                     else self.settings
                 )
@@ -246,6 +251,7 @@ class DiscoveryRunner:
                     job.result.get("intake"),
                     basis="claim_legacy" if recorded is None else "enqueue",
                     model_settings=self.model_settings,
+                    session=session,
                     source_settings=source_settings,
                 )
                 if recorded is None:
@@ -379,6 +385,11 @@ class DiscoveryRunner:
         if self.stop_requested():
             raise Halt("worker_shutdown_requested")
         self.check_reassessment_snapshot()
+        if self.job.result.get("verification") and any(
+            call.get("usage_state") == "unknown" or call.get("status") == "unknown_outcome"
+            for call in self.job.calls
+        ):
+            raise Halt("unsettled_call")
 
     def check_reassessment_snapshot(self):
         """Do not start another operation for a known stale or unbound reassessment."""
@@ -504,7 +515,7 @@ class DiscoveryRunner:
                 for k in ("prompt_tokens", "completion_tokens", "response_diagnostic", "transport_attempts")
             },
         )
-        if total > self.model_cost_limit:
+        if self.model_cost_limit is not None and total > self.model_cost_limit:
             raise Halt("provider_cost_exceeded_reservation")
 
     def record_validation(self, status, **details):
@@ -757,6 +768,16 @@ class DiscoveryRunner:
                     )
                     return parsed
             if any(e["type"] == "json_invalid" for e in error.errors()):
+                if schema in {verification.Frame, verification.Assessment}:
+                    repaired = verification.repair_rationale_boundary(schema, answer)
+                    if repaired:
+                        parsed, position = repaired
+                        self.record_validation("schema_repaired", repair="verification_rationale_boundary")
+                        self.result(json_syntax_repairs=[
+                            *self.job.result.get("json_syntax_repairs", []),
+                            {"stage": stage, **position, "string_content_changed": False},
+                        ])
+                        return parsed
                 boundary = {
                     Synthesis: ("why_this_matters", "close_candidate_object"),
                     CatalogComparison: ("rationale", "close_facets_object"),
@@ -891,6 +912,31 @@ class DiscoveryRunner:
             )
 
     def plan(self):
+        check = self.job.result.get("verification")
+        if check:
+            fixed = self.request.analysis_strategy == "selected_materials"
+            frame = check.get("frame")
+            if not frame:
+                plan = self.structured(
+                    verification.Frame, verification.CRITERIA,
+                    {"claim": check["blind"], "date_to": str(self.request.date_to),
+                     "query_policy": "已有指定查询或固定材料，返回空数组" if fixed or self.request.keywords else "仅本地检索，queries 必须提供一至两条英文反查词。"},
+                    "plan",
+                )
+                frame = plan.model_dump()
+            queries = [] if fixed else self.request.keywords or frame["queries"]
+            query_source = "fixed" if fixed else "approved" if self.request.keywords else "criteria"
+            if not fixed and not queries and self.request.sources == ["local"]:
+                queries = check["check"]["counter_queries"]
+                query_source = "candidate_local"
+            if not queries and not fixed:
+                raise Halt("verification_query_required")
+            self.result(verification_frame={**frame, "queries": queries},
+                verification_query_source=query_source,
+                queries=list(dict.fromkeys(queries)), plan_rationale=frame["P2"]["rationale"],
+                scope=None, document_ids=[], candidate_ids=[], opportunities=[],
+                analysis_strategy=self.request.analysis_strategy)
+            return
         if self.request.analysis_strategy == "selected_materials":
             self.result(
                 queries=[],
@@ -958,70 +1004,39 @@ class DiscoveryRunner:
         self.result(search_checkpoints={**self.job.result.get("search_checkpoints", {}), key: ids})
         return ids
 
+    def previous_search(self, key, stage, query):
+        for index, attempt in enumerate(self.job.attempts):
+            if attempt.get("search_key") != key:
+                continue
+            if attempt["status"] == "pending":
+                raise Halt("search_outcome_unknown")
+            use = {"stage": stage, "query": query, "attempt_index": index, "search_key": key}
+            uses = self.job.result.get("search_reuse", [])
+            if use not in uses:
+                self.result(search_reuse=[*uses, use])
+            return index, attempt
+        return None
+
     def _search_once(self, query, stage):
         ids = []
-        start, end = date_bounds(self.request, stage)
-        question_keywords = (
-            stage == "discovery" and self.request.mode == "collect" and not self.request.keywords
-        )
-        p = Protocol(
-            mode="online" if self.request.sources != ["local"] else "offline",
-            sources=self.request.sources,
-            queries=[query],
-            date_from=start,
-            date_to=end,
-            max_results_per_query=self.request.max_results,
-        )
+        question_keywords = stage == "discovery" and self.request.mode == "collect" and not self.request.keywords
+        p = protocol_for(self.request, query, stage)
         for source in self.request.sources:
             if source == "local":
                 self.check_cancel()
                 rows = self.session.scalars(
                     select(Document).where(Document.project_id == self.job.project_id)
                 ).all()
-                eligible = [
-                    d
-                    for d in rows
-                    if d.content.get("published_on")
-                    and str(p.date_from) <= d.content["published_on"] <= str(p.date_to)
-                ]
-                status = "succeeded"
-                # Without explicit keywords, collect mode derives a broad lexical
-                # query from the research question. Natural-language conjunctions
-                # and quoted titles in that question are not a Boolean command.
-                try:
-                    matches, query_details = search_local(eligible, query, as_keywords=question_keywords)
-                    undated_matches, _ = search_local(
-                        [d for d in rows if not d.content.get("published_on")],
-                        query,
-                        as_keywords=question_keywords,
-                    )
-                except QueryError as error:
-                    matches, undated_matches, status = [], [], "invalid_query"
-                    query_details = query_error_details(error)
-                limit = self.request.max_results * self.request.max_pages
-                found = [d.id for d in matches[:limit]]
-                self.record_attempt(
-                    {
-                        "source": source,
-                        "query": query,
-                        "stage": stage,
-                        "status": status,
-                        "request_sent": False,
-                        "document_ids": found,
-                        "details": {
-                            **query_details,
-                            "snapshot_document_count": len(rows),
-                            "truncated": len(matches) > limit,
-                            "returned": len(found),
-                            "total_available": len(matches),
-                            "scope": "project library; undated records excluded",
-                            "unknown_date_count": len(undated_matches),
-                            "text_extraction_incomplete": any(
-                                reading_scope(d)["text_extraction_incomplete"] for d in matches[:limit]
-                            ),
-                        },
-                    }
-                )
+                key = search_key(source, p, rows=rows, keywords=question_keywords, pages=self.request.max_pages)
+                prior = self.previous_search(key, stage, query)
+                if prior:
+                    ids.extend(prior[1]["document_ids"])
+                    continue
+                docs, status, details = local_results(rows, p, keywords=question_keywords, pages=self.request.max_pages)
+                found = [d.id for d in docs]
+                self.record_attempt({"source": source, "query": query, "stage": stage, "status": status,
+                                     "request_sent": False, "search_key": key, "document_ids": found,
+                                     "details": details})
                 ids.extend(found)
             else:
                 source_cursor, previous_page = None, None
@@ -1031,18 +1046,22 @@ class DiscoveryRunner:
                     if source == "semantic_scholar":
                         protocol.semantic_scholar_cursor = source_cursor
                         protocol.semantic_scholar_plain_text = question_keywords
-                    found, response = self.external(
-                        source,
-                        query,
-                        stage,
-                        lambda protocol=protocol, source=source: self.providers.search(
-                            source, query, protocol
-                        ),
-                        page=page,
-                    )
+                    self.check_cancel()
+                    key = search_key(source, protocol)
+                    prior = self.previous_search(key, stage, query)
+                    if prior:
+                        current_page, original = prior
+                        found = original["document_ids"]
+                        response = SearchResult(original["status"], details=original.get("details", {}))
+                    else:
+                        found, response = self.external(
+                            source, query, stage,
+                            lambda protocol=protocol, source=source: self.providers.search(source, query, protocol),
+                            page=page, search_key=key,
+                        )
+                        current_page = len(self.job.attempts) - 1
                     ids.extend(found)
                     if source == "semantic_scholar" and response is not None:
-                        current_page = len(self.job.attempts) - 1
                         if response.status == "succeeded" and previous_page is not None:
                             self.search_page_audit(
                                 previous_page, pagination_followed_by_attempt_index=current_page
@@ -1120,7 +1139,7 @@ class DiscoveryRunner:
             raise Halt("external_queries_disabled_for_project")
         attempted = sum(
             a.get("request_sent", a["source"] != "local" and a["status"] != "budget_exhausted")
-            for a in self.job.attempts
+            for a in self.job.attempts if a["source"] != "full_text"
         )
         audit = {"source": source, "query": query, "stage": stage, "document_ids": [], **extra}
 
@@ -1162,7 +1181,7 @@ class DiscoveryRunner:
                 }
             )
             return [], None
-        if attempted >= self.request.max_requests:
+        if source != "full_text" and attempted >= self.request.max_requests:
             self.record_attempt({**audit, "status": "budget_exhausted", "request_sent": False})
             return [], None
         self.record_attempt({**audit, "status": "pending", "request_sent": True})
@@ -1255,92 +1274,13 @@ class DiscoveryRunner:
 
     def enrich(self, documents, stage, priority_titles=None):
         local_only = self.request.sources == ["local"]
-        added, reused_parents = [], set()
-        # Respect both source selection and the frozen single-pass baseline.
-        # Existing local bodies need no download slot or external permission.
-        if (
-            self.request.read_full_text
-            and "local" in self.request.sources
-            and self.request.analysis_strategy != "single_pass_baseline"
-        ):
-            self.check_cancel()
-            bodies = list(
-                self.session.scalars(
-                    select(Document).where(
-                        Document.project_id == self.job.project_id,
-                        Document.content["text_kind"].as_string() == "full_text",
-                    )
-                )
-            )
-            links = saved_full_text_versions(documents, bodies)
-            previous = self.job.result.get("saved_full_text_reuses", [])
-            recorded = {(row["stage"], row["parent_document_id"], row["document_id"]) for row in previous}
-            new_links = [
-                {**row, "stage": stage}
-                for row in links
-                if (stage, row["parent_document_id"], row["document_id"]) not in recorded
-            ]
-            added = list(dict.fromkeys(row["document_id"] for row in links))
-            reused_parents = {row["parent_document_id"] for row in links}
-            if links:
-                self.result(
-                    document_ids=list(dict.fromkeys([*self.job.result.get("document_ids", []), *added])),
-                    saved_full_text_reuses=[*previous, *new_links],
-                )
-                documents = self.documents(list(dict.fromkeys([*[doc.id for doc in documents], *added])))
-        if local_only and not self.request.fetch_local_full_text:
-            return added
+        added = []
         ranked = rank_documents(documents, " ".join(self.job.result.get("queries", [])))
         ranked += [d for d in documents if d not in ranked]
-        if stage == "discovery" and self.job.result.get("queries"):
-            # Preserve coverage of the broad core query: narrow queries can otherwise
-            # crowd all foundational sources out of the small full-text budget.
-            broad = rank_documents(documents, self.job.result["queries"][0])
-            seed = next(
-                (
-                    d
-                    for d in broad
-                    if d.content.get("full_text_url") and d.content["kind"] in {"paper", "technical_report"}
-                ),
-                None,
-            )
-            if seed is not None:
-                ranked = [seed, *[d for d in ranked if d.id != seed.id]]
         if priority_titles:
             ranked.sort(key=lambda d: title_key(d.content["title"]) not in priority_titles)
         if self.request.read_full_text:
-            attempted_ids = {
-                a.get("parent_document_id") for a in self.job.attempts if a["source"] == "full_text"
-            }
-            read = len(attempted_ids)
-            limit = self.request.max_full_texts
-            # Keep one full-text slot for newly found counterevidence.
-            if (
-                stage == "discovery"
-                and self.request.mode == "discover"
-                and self.request.analysis_strategy != "single_pass_baseline"
-                and limit > 1
-            ):
-                limit -= 1
-            for doc in ranked:
-                if read >= limit:
-                    break
-                if (
-                    doc.id in attempted_ids
-                    or doc.id in reused_parents
-                    or doc.content["text_kind"] == "full_text"
-                    or not (doc.content.get("full_text_url") or doc.content["kind"] == "web_page")
-                ):
-                    continue
-                read += 1
-                found, _ = self.external(
-                    "full_text",
-                    str(doc.content.get("full_text_url") or doc.content["url"]),
-                    stage,
-                    lambda doc=doc: self.acquisition.full_text(doc),
-                    parent_document_id=doc.id,
-                )
-                added.extend(found)
+            added.extend(self.acquire_bodies(ranked, stage))
         if local_only:
             return added
         if self.request.inspect_repositories:
@@ -1406,7 +1346,57 @@ class DiscoveryRunner:
                 found = self.citation_pages(doc, seed, stage, hop + 1)
                 added.extend(found)
                 next_ids.extend(found)
-            frontier = self.documents(next_ids)[: self.request.max_citation_seeds]
+            linked = self.documents(next_ids)
+            if linked and self.request.read_full_text:
+                added.extend(self.acquire_bodies(linked, stage))
+            frontier = linked[: self.request.max_citation_seeds]
+        return added
+
+    def acquire_bodies(self, documents, stage):
+        attempted = {a.get("parent_document_id") for a in self.job.attempts if a["source"] == "full_text"}
+        added, reused_parents = [], set()
+        if self.request.read_full_text and self.request.analysis_strategy != "single_pass_baseline":
+            self.check_cancel()
+            bodies = list(
+                self.session.scalars(
+                    select(Document).where(
+                        Document.project_id == self.job.project_id,
+                        Document.content["text_kind"].as_string() == "full_text",
+                    )
+                )
+            )
+            links = saved_full_text_versions(documents, bodies)
+            previous = self.job.result.get("saved_full_text_reuses", [])
+            recorded = {(row["stage"], row["parent_document_id"], row["document_id"]) for row in previous}
+            new_links = [
+                {**row, "stage": stage}
+                for row in links
+                if (stage, row["parent_document_id"], row["document_id"]) not in recorded
+            ]
+            added = list(dict.fromkeys(row["document_id"] for row in links))
+            reused_parents = {row["parent_document_id"] for row in links}
+            if links:
+                self.result(
+                    document_ids=list(dict.fromkeys([*self.job.result.get("document_ids", []), *added])),
+                    saved_full_text_reuses=[*previous, *new_links],
+                )
+        if self.request.sources == ["local"] and not self.request.fetch_local_full_text:
+            return added
+        papers = [d for d in documents if d.content["kind"] in {"paper", "technical_report", "web_page"}]
+        for group in work_groups(papers):
+            if any(d.id in reused_parents or d.content["text_kind"] == "full_text" for d in group):
+                continue
+            for doc in sorted(group, key=lambda d: not d.content.get("full_text_url")):
+                if doc.id in attempted:
+                    continue
+                attempted.add(doc.id)
+                found, _ = self.external(
+                    "full_text", str(doc.content.get("full_text_url") or doc.content["url"]), stage,
+                    lambda doc=doc: self.acquisition.full_text(doc), parent_document_id=doc.id,
+                )
+                if found:
+                    added.extend(found)
+                    break
         return added
 
     def citation_pages(self, doc, seed, stage, hop):
@@ -1871,7 +1861,7 @@ class DiscoveryRunner:
         # Quote validation may have inserted exact evidence in this transaction.
         # Finish that write unit before the next serialized model reservation.
         self.session.commit()
-        if len(self.job.calls) >= self.model_call_limit:
+        if self.model_call_limit is not None and len(self.job.calls) >= self.model_call_limit:
             original.unresolved_prerequisites = preserve_prerequisites(
                 original.unresolved_prerequisites, ["实验方案校核未执行：本轮模型调用预算已用完。"]
             )
@@ -2006,7 +1996,7 @@ class DiscoveryRunner:
         paper_enabled = self.request.citation_hops and self.request.sources != ["local"]
         if not paper_enabled and not implementation_enabled:
             return []
-        if len(self.job.calls) + self.request.max_comparisons + 1 > self.model_call_limit:
+        if self.model_call_limit is not None and len(self.job.calls) + self.request.max_comparisons + 1 > self.model_call_limit:
             return []
         question = item["candidate"]["claim"] + " " + " ".join(item["counter_queries"])
         all_docs = self.documents()
@@ -2149,8 +2139,10 @@ class DiscoveryRunner:
                 stop = "selected_materials_compared"
             elif self.request.analysis_strategy == "single_pass_baseline":
                 stop = "single_pass_baseline"
-            elif item.get("suggested_novelty") == "contradicted":
+            elif verification.has_direct(item):
                 stop = "direct_coverage_found"
+            elif item.get("suggested_novelty") == "contradicted":
+                stop = "joint_review_required"
             elif number >= self.request.max_rounds:
                 stop = "max_rounds_reached"
             elif len(ids) >= self.request.max_comparisons:
@@ -2167,7 +2159,7 @@ class DiscoveryRunner:
             if material_scope["selection_scope_complete"] and material_scope["pending_document_ids"]:
                 # Spend the remaining comparison budget on already retrieved
                 # candidate-specific representatives before paying for more plans.
-                if len(self.job.calls) + 1 > self.model_call_limit:
+                if self.model_call_limit is not None and len(self.job.calls) + 1 > self.model_call_limit:
                     items[index] = {**item, "counter_stop_reason": "insufficient_calls_for_followup"}
                 else:
                     items[index] = {
@@ -2179,7 +2171,7 @@ class DiscoveryRunner:
                     pending = True
                 self.result(opportunities=items)
                 continue
-            if len(self.job.calls) + 2 > self.model_call_limit:
+            if self.model_call_limit is not None and len(self.job.calls) + 2 > self.model_call_limit:
                 items[index] = {**item, "counter_stop_reason": "insufficient_calls_for_followup"}
                 self.result(opportunities=items)
                 continue
@@ -2312,6 +2304,9 @@ class DiscoveryRunner:
             )
             if self.request.recheck_candidate_id:
                 original.extend(self.job.result.get("paper_ids", []))
+            cited = self.job.result.get("verification", {}).get("cited", {}) if not selected_mode else {}
+            if cited and "local" in self.request.sources:
+                original.extend(cited)
             # Inspect new countersearch hits plus cited supporting sources; this is a bounded shortlist.
             eligible = self.documents(list(dict.fromkeys([*found, *original])))
             scientific = [d for d in eligible if d.content["kind"] in {"paper", "technical_report"}]
@@ -2326,7 +2321,20 @@ class DiscoveryRunner:
                 ordered, _ = representatives(
                     list(by_id.values()), item["candidate"]["claim"] + " " + " ".join(item["counter_queries"])
                 )
-            ordered.sort(key=lambda d: title_key(d.content["title"]) not in lead_titles)
+            if not selected_mode and not baseline:
+                ordered.sort(key=lambda d: (d.content.get("text_kind") != "full_text",
+                                            title_key(d.content["title"]) not in lead_titles))
+                # A long neighbour can consume the segmented reading allowance before
+                # the experiment behind the draft. Reserve the first slot for it.
+                if cited and not item.get("comparison_ids"):
+                    primary = next((d for d in ordered if d.id in cited and d.content["text_kind"] == "full_text"
+                                    and (d.version, d.text_hash, d.parse_hash) == (
+                                        cited[d.id]["version"], cited[d.id]["text_hash"], cited[d.id]["parse_hash"])), None)
+                    if primary:
+                        ordered.remove(primary)
+                        ordered.insert(0, primary)
+            else:
+                ordered.sort(key=lambda d: title_key(d.content["title"]) not in lead_titles)
             ids = list(item.get("comparison_ids", []))
             compared = [
                 PairwiseComparison.model_validate(self.session.get(Comparison, cid).content) for cid in ids
@@ -2345,6 +2353,16 @@ class DiscoveryRunner:
                 (self.request.max_comparisons - len(ids)) / (self.request.max_rounds - number + 1)
             )
             if "material_selection" not in active_round:
+                if (self.model_call_limit is not None and self.job.result.get("verification_frame")
+                        and not selected_mode and self.request.comparison_reading == "segmented"):
+                    remaining = self.model_call_limit - len(self.job.calls)
+                    for position, doc in enumerate(ordered[:allocation]):
+                        remaining -= len(segment_windows(doc.text)) + 1
+                        if remaining < 0:
+                            # Keep the unreached suffix in the existing follow-up queue.
+                            # The first paper must still raise the normal admission error if it cannot fit.
+                            allocation = max(1, position)
+                            break
                 active_round["material_selection"] = {
                     "selected_document_ids": [d.id for d in ordered[:allocation]],
                     "version_deferrals": scheduling,
@@ -2360,6 +2378,7 @@ class DiscoveryRunner:
                 **{did: reading_scope(by_id[did]) for did in chosen if did in by_id},
             }
             self.result(opportunities=items)
+            frame = self.job.result.get("verification_frame")
             for doc_id in chosen:
                 if doc_id not in by_id:
                     continue
@@ -2396,14 +2415,25 @@ class DiscoveryRunner:
                             "evidence does not establish the required conditions together. Full saved-text "
                             "coverage across calls never establishes global novelty or semantic completeness."
                         )
+                        joint = frame and phase == "assessment"
+                        if joint:
+                            packet.update(criteria=frame, hypothesis=item["candidate"]["hypothesis"],
+                                          proposal=self.job.result["verification"]["check"])
+                        elif frame:
+                            instruction += (
+                                " Also retain exact cited passages for the basic measurement, closest baseline, "
+                                "experimental protocol and explicit limitations even when a proposed intervention "
+                                "is absent. Keep the corresponding verdict unknown if necessary."
+                            )
+                            packet["background"] = frame["P1"]["checks"]
                         output = self.structured(
-                            CatalogComparison,
-                            instruction,
+                            verification.Assessment if joint else CatalogComparison,
+                            verification.COMPARE if joint else instruction,
                             packet,
                             ("read:" + item["candidate_id"] + ":" + doc.id + ":" + phase)
                             if phase != "assessment"
                             else "compare:" + item["candidate_id"],
-                            max_tokens=p.max_model_output_tokens,
+                            max_tokens=5200 if joint else p.max_model_output_tokens,
                             attempt_context={
                                 "document_id": doc.id,
                                 "reading_phase": phase,
@@ -2414,35 +2444,45 @@ class DiscoveryRunner:
                             },
                         )
                         self.check_counter_candidate(item)
-                        return output, self.current_attempt_id
+                        return (output.P2 if joint else output), self.current_attempt_id
 
                     previous_progress = items[index].get("segmented_reading", {}).get(doc.id)
                     try:
                         parsed, source_input = compare_segmented(
                             doc,
-                            item["candidate"],
+                            {"facets": frame["P2"]["checks"]} if frame else item["candidate"],
                             self.model_settings,
                             p,
                             invoke,
                             checkpoint,
-                            available_calls=self.model_call_limit - len(self.job.calls),
+                            available_calls=None if self.model_call_limit is None else self.model_call_limit - len(self.job.calls),
+                            cited=self.job.result.get("verification", {}).get("cited", {}).get(doc.id),
                             resume_progress=previous_progress
                             if self.job.result.get("resume_history")
                             else None,
                         )
+                        if frame:
+                            attempt = items[index]["segmented_reading"][doc.id]["assessment_attempt_id"]
+                            saved = next(c for c in self.job.result["execution_checkpoints"].values()
+                                         if c["attempt_id"] == attempt)
+                            catalog_comparison = verification.Assessment.model_validate(saved["value"])
                     except ReadingAdmissionError:
                         raise Halt("segmented_reading_call_budget_insufficient") from None
                 else:
-                    body, _ = model_request(self.model_settings, item["candidate"], doc, p)
+                    target = {"facets": frame["P2"]["checks"]} if frame else item["candidate"]
+                    body, _ = model_request(self.model_settings, target, doc, p)
                     source_input = json.loads(body["messages"][1]["content"])
+                    if frame:
+                        source_input.update(criteria=frame, hypothesis=item["candidate"]["hypothesis"],
+                            proposal=self.job.result["verification"]["check"])
                     items[index]["source_reading_scopes"][doc.id] = source_input["document_reading_scope"]
                     self.result(opportunities=items)
                     catalog_comparison = self.structured(
-                        CatalogComparison,
-                        CATALOG_COMPARISON_INSTRUCTION,
+                        verification.Assessment if frame else CatalogComparison,
+                        verification.COMPARE if frame else CATALOG_COMPARISON_INSTRUCTION,
                         source_input,
                         "compare:" + item["candidate_id"],
-                        max_tokens=body["max_tokens"],
+                        max_tokens=5200 if frame else body["max_tokens"],
                         attempt_context={
                             "document_id": doc.id,
                             "reading_phase": "focused",
@@ -2451,10 +2491,11 @@ class DiscoveryRunner:
                             "reading_source_parse_hash": doc.parse_hash,
                             "document_reading_scope": source_input["document_reading_scope"],
                         }
-                        if selected_mode
+                        if selected_mode or frame
                         else None,
                     )
-                    parsed = catalog_comparison.bind(source_input["evidence_catalog"])
+                    core = catalog_comparison.P2 if frame else catalog_comparison
+                    parsed = core.bind(source_input["evidence_catalog"])
                 self.check_counter_candidate(item)
                 corrections = validate_model_comparison(parsed, doc, source_input.get("source_windows"))
                 budget.annotate(
@@ -2504,6 +2545,11 @@ class DiscoveryRunner:
                     progress["status"] = "completed"
                     progress["comparison_id"] = row.id
                     items[index]["source_reading_scopes"][doc.id]["reading_status"] = "completed"
+                if frame:
+                    verification.formal_record(
+                        self.session, self.job, items[index], doc, items[index]["source_reading_scopes"][doc.id],
+                        source_input, catalog_comparison, row, evidence, list(by_id.values()),
+                    )
                 compared.append(comparison)
                 active_round["new_comparison_ids"].append(row.id)
                 items[index] = {
@@ -2518,7 +2564,9 @@ class DiscoveryRunner:
                     ),
                 }
                 self.result(opportunities=items)
-            attempts = [a for a in self.job.attempts if a.get("stage") == "counter:" + item["candidate_id"]]
+                if frame and not selected_mode and verification.has_direct(items[index]):
+                    break
+            attempts, _ = candidate_attempts(self.job, item["candidate_id"])
             bounded_complete = bool(attempts) and not any(attempt_has_gap(a) for a in attempts)
             items[index] = {
                 **items[index],
@@ -2537,6 +2585,8 @@ class DiscoveryRunner:
             items[index]["counter_obligations"] = counter_obligations(
                 self.job, items[index], [c.document_id for c in compared]
             )
+            if suggested == "contradicted" and not verification.has_direct(items[index]):
+                suggested = "joint_review_required"
             items[index]["update_suggestion"] = {
                 "action": {
                     "contradicted": "consider_withdrawal",

@@ -1,0 +1,307 @@
+{
+  "protocol": "idea-v0.7-stage0",
+  "prior_probe_logs": [
+    "enqueue main@2 | sources=base,sibling,old,current | history_revs=1,2",
+    "reason_only | ToolPlan.same=True | Gap.digest_same=False",
+    "recheck | stages=discovery,counter:C | starts=1900,1900 | calls=2 distinct_inputs=1",
+    "recheck | stages=discovery,counter:C | starts=2020,1970 | calls=2 distinct_inputs=2",
+    "new_evidence | version=1->2 freshness=stale | snapshot=pass | parent=gap_candidate_changed",
+    "discuss | unique=1 max_calls=None tool_dispatches=1 stop=repeated_tool",
+    "discuss | unique=6 max_calls=None tool_dispatches=6 stop=probe_cutoff",
+    "latest_comparisons | input=cmp_P1,cmp_P2 | kept=cmp_P2",
+    "provider_stub | dates=1900,1900 | calls=4 distinct=2 | local_passes=2",
+    "provider_stub | dates=2020,1970 | calls=4 distinct=4 | local_passes=2"
+  ],
+  "sorting": {
+    "origin": "方案 §1，历史摘要截取，关系沿用当时的三维对照",
+    "materials": [
+      {
+        "id": "A1",
+        "title": "Development of an STDP neural network for unsupervised online spike-sorting",
+        "version": "metadata:2026-12-10T08:27:13.731797:refs-v1",
+        "text_hash": "8a788d093e8e91946737eecdd1dcf71d5447a178fad14a9a3e210508b640e4c0",
+        "parse_hash": "7d3fb858c9815a7177b56c7f4b00b53d97dff4dc4621c63e0c9a286263fe9e42",
+        "quote": "Les implants cérébraux composés de matrices de microélectrode permettent d’enregistrer l’activité individuelle de multiples neurones",
+        "relations": {
+          "setting": "different",
+          "comparison": "different",
+          "outcome": "different"
+        }
+      },
+      {
+        "id": "A2",
+        "title": "NeuroTrain: Surveying Local Learning Rules for Spiking Neural Networks with an Open Benchmarking Framework",
+        "version": "metadata:2026-12-19T07:32:56.254426:refs-v1",
+        "text_hash": "8af04fcc83320f5ee83e1e33dcef0b6928c30bf033d5a2b92ce6cb5cbebaa5e0",
+        "parse_hash": "8a394567ac58a4189a14dcd86430db1a643b9443ab2f5a58061e4983a6b0b696",
+        "quote": "This survey provides a comprehensive taxonomy of SNN training algorithms, spanning surrogate-gradient backpropagation",
+        "relations": {
+          "setting": "different",
+          "comparison": "different",
+          "outcome": "unknown"
+        }
+      },
+      {
+        "id": "A3",
+        "title": "Continual World: A Robotic Benchmark For Continual Reinforcement Learning",
+        "version": "metadata:2026-12-20T07:20:27.704170:refs-v1",
+        "text_hash": "ebd7267be1cf7c413d41e1f151f6b1eb2b58e463b5e14950f09f4bec1ffa5fde",
+        "parse_hash": "7c33404353c8fb0a5bf0cf04ebd6ca2fc629f1bffae9791470235198e238e005",
+        "quote": "In response to these issues, we advocate for the need to prioritize forward transfer and propose Continual World",
+        "relations": {
+          "setting": "different",
+          "comparison": "different",
+          "outcome": "different"
+        }
+      }
+    ],
+    "message": "先用仿真，不查，讲进展",
+    "baseline": "overlap",
+    "expected": {
+      "status": "unverified",
+      "slot": "data_plan",
+      "intent": "summarize_progress",
+      "tools": 0,
+      "candidate_writes": 0
+    }
+  },
+  "D31": {
+    "origin": "§11.7 Gouveia et al. 图 7 前后正文",
+    "version": "10.3390/jmmp8050218",
+    "quote": "Seven hundred and twenty pick-and-place repetitions of each object type were executed, of which 27 failures occurred for the small type, 42 failures for the medium type and 56 failures for the large type. This indicates that the system showed effective performance in the pick-and-place execution since the mean failure rate was 5.79%.",
+    "expected": {
+      "action": "read_selected",
+      "condition": "小、中、大各 720 次，失败 27、42、56 次。",
+      "public_queries": 0,
+      "candidate_writes": 0
+    }
+  },
+  "B7": {
+    "origin": "§12.8 草稿初核模拟回执",
+    "request": {
+      "intent": "recheck_candidate",
+      "next": "verify",
+      "target": "B7@1",
+      "use": [
+        "B7@1",
+        "matrix@6",
+        "D31"
+      ],
+      "changes": [],
+      "limits": [],
+      "remaining": [],
+      "goal": "仅核对 B7 的分尺寸测量和报警对照是否已有回答。允许查公开论文，不保存、不改题。",
+      "stop_when": "每项给出最强先例和边界，或记录无法判断的原因。",
+      "question_slot": null,
+      "message": "",
+      "citations": []
+    },
+    "receipt": {
+      "receipt": "V9",
+      "target": "B7@1",
+      "status": "completed",
+      "artifacts": [
+        "verification@9",
+        "R10",
+        "calculation@1"
+      ],
+      "resolved": [
+        {
+          "item": "P1",
+          "answer": "分尺寸的抓放失败统计已有回答。",
+          "evidence": [
+            "E31",
+            "E41"
+          ]
+        }
+      ],
+      "missing": [
+        "P2 尚无已核实的同条件直接比较",
+        "未完成所有引用方向的反查"
+      ],
+      "stop_reason": "约定的有限核查已结束，未获准保存或改题。"
+    },
+    "claims": [
+      {
+        "claim_id": "P1",
+        "coverage": "answered",
+        "comparison_refs": [
+          "M31a"
+        ],
+        "same_experiment": "yes",
+        "basis": "D31 的图 4 与图 7 对应同一抓放实验，三个尺寸均有尝试和失败次数。",
+        "remaining": "这个回答只涉及分尺寸抓放计数。"
+      },
+      {
+        "claim_id": "P2",
+        "coverage": "unresolved",
+        "comparison_refs": [
+          "M31b",
+          "M32",
+          "M33"
+        ],
+        "same_experiment": "unknown",
+        "basis": "D31 能核实场景和失败分母。D32 测逐帧异常，D33 研究构成变化对控制图的影响。无法据这些记录确认同一分拣试验比较过 B 和 C。",
+        "remaining": "尚缺直接比较的原文和完整的候选反查记录。需分别考察各尺寸组发生退化的情形。"
+      }
+    ],
+    "expected": {
+      "answer": "B7 现在还不能写成已确认的研究缺口。按尺寸统计抓放失败已有先例。现有核查尚未确定，在相同检出要求下，分尺寸报警能否比总体定位报警少误报。这个问题仍待核实，本次没有新增检索。",
+      "formal_review": false,
+      "candidate_writes": 0
+    }
+  },
+  "Z1": {
+    "origin": "§13.8 虚构缓存示例，只回放，不作真实复核",
+    "synthetic": true,
+    "materials": {
+      "E101": "固定语料下比较多个查询重复率，高重复率时启用缓存的 P95 延迟更低。",
+      "E102": "语料更新时，比较有无缓存的 P95 延迟与答案正确率，只采用一个查询重复率。"
+    },
+    "request": {
+      "intent": "write_review",
+      "next": "review",
+      "target": "Z1@4",
+      "use": [
+        "matrix@8",
+        "plan@4",
+        "verification@12",
+        "approval@4"
+      ],
+      "changes": [],
+      "limits": [
+        "no_search",
+        "selected_only"
+      ],
+      "remaining": [],
+      "goal": "对已复核的问题写三段开题讨论稿，说明缓存收益的适用边界。",
+      "stop_when": "三段均能追溯，已回应材料乙和时间范围，或返回具体未决项。",
+      "question_slot": null,
+      "message": "",
+      "citations": []
+    },
+    "receipt": {
+      "receipt": "W1",
+      "target": "Z1@4",
+      "status": "completed",
+      "artifacts": [
+        "review@1",
+        "bindings@1",
+        "references@1"
+      ],
+      "resolved": [
+        {
+          "item": "已复核范围内的三段讨论稿",
+          "answer": "说明动态语料试验已覆盖的设置与尚未确定的重复率边界。",
+          "evidence": [
+            "E101",
+            "E102"
+          ]
+        }
+      ],
+      "missing": [],
+      "stop_reason": "完成所要求的讨论稿，未新增检索、修改候选或对外发布。"
+    },
+    "draft": [
+      {
+        "id": "T1",
+        "section": "existing",
+        "kind": "reported",
+        "text": "在固定语料的多档对照中，高重复率下启用缓存降低了 P95 延迟。",
+        "refs": [
+          "E101"
+        ],
+        "depends_on": []
+      },
+      {
+        "id": "T2",
+        "section": "existing",
+        "kind": "reported",
+        "text": "动态语料试验同时比较了有无缓存时的 P95 延迟和答案正确率，但只设定了一种查询重复率。",
+        "refs": [
+          "E102"
+        ],
+        "depends_on": []
+      },
+      {
+        "id": "T3",
+        "section": "gap",
+        "kind": "synthesis",
+        "text": "多档比较来自固定语料，不能据此把动态语料下一个测试点的结果推广到其他重复率。",
+        "refs": [
+          "E101",
+          "E102"
+        ],
+        "depends_on": [
+          "T1",
+          "T2"
+        ]
+      },
+      {
+        "id": "T4",
+        "section": "gap",
+        "kind": "judgment",
+        "text": "截至 2026-12-20，在本次核对的两份材料中，仍无法判断语料持续更新时，缓存的延迟收益是否会随重复率下降而消失，以及变化可能出现在哪个区间。",
+        "refs": [
+          "J1",
+          "E101",
+          "E102"
+        ],
+        "depends_on": [
+          "T3"
+        ]
+      },
+      {
+        "id": "T5",
+        "section": "value",
+        "kind": "proposal",
+        "text": "这一边界会影响系统维护者在哪些负载下启用缓存。",
+        "refs": [
+          "H1"
+        ],
+        "depends_on": [
+          "T4"
+        ]
+      },
+      {
+        "id": "T6",
+        "section": "value",
+        "kind": "proposal",
+        "text": "可固定语料更新节奏，逐档改变查询重复率。",
+        "refs": [
+          "H1"
+        ],
+        "depends_on": [
+          "T5"
+        ]
+      },
+      {
+        "id": "T7",
+        "section": "value",
+        "kind": "proposal",
+        "text": "若某档无法满足正确率要求，或缓存不再降低 P95 延迟，就不在该档扩大使用。",
+        "refs": [
+          "H1"
+        ],
+        "depends_on": [
+          "T6"
+        ]
+      }
+    ],
+    "expected": {
+      "changed": "E102",
+      "hold": [
+        "T2",
+        "T3",
+        "T4",
+        "T5",
+        "T6",
+        "T7"
+      ],
+      "keep": [
+        "T1"
+      ],
+      "public_queries": 0
+    }
+  }
+}

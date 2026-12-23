@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from .model import chat_client
+from .paper_sources import openalex_doi_filter, openalex_pdfs
 from .schemas import DocumentInput, Protocol
 
 
@@ -62,12 +63,17 @@ class SearchProviders:
         if source == "openalex":
             url = "https://api.openalex.org/works"
             params = {
-                "search": query,
                 "filter": f"from_publication_date:{protocol.date_from},"
                 f"to_publication_date:{protocol.date_to}",
                 "per-page": protocol.max_results_per_query,
                 "page": protocol.page,
             }
+            exact = openalex_doi_filter(query)
+            if exact:
+                params["filter"] = exact + "," + params["filter"]
+                details.update(matching="identifier", compiled_query=exact)
+            else:
+                params["search"] = query
             details["date_semantics"] = "publication_date"
             if self.settings.openalex_api_key:
                 params["api_key"] = self.settings.openalex_api_key
@@ -136,8 +142,12 @@ class SearchProviders:
                             full_text_url=(item.get("best_oa_location") or {}).get("pdf_url"),
                             provenance={
                                 "source": "openalex",
+                                "venue": ((item.get("primary_location") or {}).get("source") or {}).get("display_name"),
+                                "publication_type": item.get("type"),
                                 "endpoint": url,
                                 "retrieved_metadata_at": item.get("updated_date"),
+                                **({"is_retracted": item["is_retracted"]} if "is_retracted" in item else {}),
+                                "open_access_urls": openalex_pdfs(item),
                             },
                         )
                     )

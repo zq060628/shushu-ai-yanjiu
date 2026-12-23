@@ -28,7 +28,7 @@ class ExplorationTests(unittest.TestCase):
         self.project = Project(name='science', config={'allow_model_egress':True})
         self.session.add_all([self.actor,self.project]); self.session.flush()
         self.session.add(Membership(project_id=self.project.id,actor_id=self.actor.id,role='owner'))
-        self.sample = json.loads((Path(__file__).resolve().parents[1]/'src/research_ledger/static/exploration-example.json').read_text(encoding='utf-8'))
+        self.sample = json.loads(Path(__file__).with_name('exploration-example.json').read_text(encoding='utf-8'))
         self.doc = Document(project_id=self.project.id, external_id='test',version='1',text_hash=digest('text'),parse_hash=digest('parse'),content={'title':'Test source','text_kind':'abstract'},text=self.sample['sources'][0]['text'])
         self.candidate = Candidate(project_id=self.project.id,created_by=self.actor.id,content={'title':'OFDM 突发误码来自信道估计失配还是同频干扰？','claim':'这是需要检验的机制问题，尚未确认新颖性。','facets':{'constraints':'使用现有离线数据'}})
         self.session.add_all([self.doc,self.candidate]); self.session.commit()

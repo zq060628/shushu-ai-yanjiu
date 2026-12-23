@@ -287,10 +287,10 @@ def ask(session, settings, project_id, actor_id, data, transport=None):
     project = session.get(Project, project_id)
     if not project.config.get("allow_model_egress"):
         raise DomainError("model_egress_disabled_for_project", 403)
-    status = public_status(settings, project_id)
+    status = public_status(settings, project_id, session)
     if not status["configured"]:
         raise DomainError(status.get("blocked_reason") or "model_not_configured", 422)
-    configured = for_project(settings, project_id)
+    configured = for_project(settings, project_id, session)
     try:
         transport = model_transport(configured, transport)
     except ModelEndpointBlocked as error:

@@ -134,7 +134,7 @@ def add_evidence(session, project_id: str, data: EvidenceInput):
     return evidence
 
 
-def validate_comparison(session, project_id: str, data: PairwiseComparison):
+def validate_comparison(session, project_id: str, data: PairwiseComparison, *, additional_evidence_ids=()):
     doc = session.get(Document, data.document_id)
     if doc is None or doc.project_id != project_id:
         raise DomainError("document_not_found", 404)
@@ -144,22 +144,43 @@ def validate_comparison(session, project_id: str, data: PairwiseComparison):
         facet["verdict"] != "unknown" for facet in data.facets.model_dump().values()
     ):
         raise DomainError("source_identity_conflict", 422)
-    for facet in data.facets.model_dump().values():
-        for eid in facet["evidence_ids"]:
-            ev = session.get(Evidence, eid)
-            if ev is None or ev.project_id != project_id or ev.document_id != doc.id:
-                raise DomainError("evidence_not_bound_to_comparison_document", 422)
-            if ev.parse_hash != doc.parse_hash or not verify_quote(doc.text, ev.start, ev.end, ev.quote):
-                raise DomainError("evidence_integrity_failed", 422)
+    evidence_ids = {eid for f in data.facets.model_dump().values() for eid in f["evidence_ids"]}
+    for eid in evidence_ids.union(additional_evidence_ids):
+        ev = session.get(Evidence, eid)
+        if ev is None or ev.project_id != project_id or ev.document_id != doc.id:
+            raise DomainError("evidence_not_bound_to_comparison_document", 422)
+        if ev.parse_hash != doc.parse_hash or not verify_quote(doc.text, ev.start, ev.end, ev.quote):
+            raise DomainError("evidence_integrity_failed", 422)
 
 
-def review_comparison(session, project_id, candidate_id, actor_id, expected_version, comparison):
+def review_comparison(session, project_id, candidate_id, actor_id, expected_version, comparison, *, verification=None):
     candidate = candidate_for(session, project_id, candidate_id)
     if candidate.lifecycle != "active":
         raise DomainError("candidate_not_active", 409)
     if candidate.created_by == actor_id:
         raise DomainError("independent_reviewer_required", 409)
     validate_comparison(session, project_id, comparison)
+    audit = None
+    if verification:
+        from .idea_verification import review_audit
+
+        audit = review_audit(session, candidate, comparison, verification)
+        if verification.claims == ["P1"]:
+            # Background facts never supersede the candidate's core comparison.
+            changed = session.execute(update(Candidate).where(
+                Candidate.id == candidate_id, Candidate.version == expected_version
+            ).values(version=expected_version + 1))
+            if changed.rowcount != 1:
+                session.rollback()
+                raise DomainError("candidate_version_conflict", 409)
+            event = LedgerEvent(project_id=project_id, candidate_id=candidate_id, actor_id=actor_id,
+                kind="verification_background_reviewed", payload={
+                    "before": {"version": expected_version}, "after": {"version": expected_version+1},
+                    "verification": audit,
+                })
+            session.add(event)
+            session.commit()
+            return event
     latest = list(
         session.scalars(
             select(Comparison)
@@ -204,6 +225,7 @@ def review_comparison(session, project_id, candidate_id, actor_id, expected_vers
                 "before": before,
                 "after": {"novelty": novelty, "version": expected_version + 1},
                 "comparison_id": row.id,
+                **({"verification": audit} if audit else {}),
             },
         )
     )
@@ -449,7 +471,14 @@ def candidate_card(session, project_id, candidate_id):
     )
     # A later human review supersedes the machine suggestion for that same document.
     pending_assessment = pending_assessment_snapshot(comparisons).get(candidate.id)
+    verification = None
+    if latest_reassessment and latest_reassessment.result.get("verification_frame"):
+        from .idea_verification import current_review
+
+        verification = current_review(session, latest_reassessment, candidate, events,
+                                      {c.id: c for c in comparisons})
     return {
+        "verification": verification,
         "priority": priorities.view(candidate, priorities.project_context(session, project_id), pending_assessment),
         "pilots": pilots.summary(candidate, events),
         "latest_ledger_decision": row_dict(latest_decision) if latest_decision else None,

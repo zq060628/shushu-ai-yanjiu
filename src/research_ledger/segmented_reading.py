@@ -69,8 +69,13 @@ def segment_windows(text):
     return result
 
 
-def assessment_input(settings, candidate, document, protocol, completed):
+def assessment_input(settings, candidate, document, protocol, completed, cited=None):
     passages = {}
+    if cited and all(cited[k] == getattr(document, k) for k in ("version", "text_hash", "parse_hash")):
+        for start, end in cited["ranges"]:
+            if not 0 <= start < end <= len(document.text):
+                raise ValueError("invalid_reading_window")
+            passages[start, end] = document.text[start:end]
     parsed_parts = []
     for part in completed:
         parsed = ModelComparison.model_validate(part["comparison"])
@@ -109,7 +114,8 @@ def assessment_input(settings, candidate, document, protocol, completed):
 
 
 def compare_segmented(
-    document, candidate, settings, protocol, invoke, checkpoint, *, available_calls, resume_progress=None
+    document, candidate, settings, protocol, invoke, checkpoint, *, available_calls, resume_progress=None,
+    cited=None,
 ):
     """Invoke each chunk and one joint assessment; no retries, budgets or transport here.
 
@@ -182,7 +188,7 @@ def compare_segmented(
         scope["validated_text_complete"] = scope["provided_text_complete"]
         checkpoint(copy.deepcopy(progress), scope)
 
-    if progress["required_model_calls"] > available_calls:
+    if available_calls is not None and progress["required_model_calls"] > available_calls:
         progress["status"] = "not_started_budget"
         persist()
         raise ReadingAdmissionError(progress["required_model_calls"], available_calls)
@@ -214,7 +220,7 @@ def compare_segmented(
             persist()
         progress["status"] = "awaiting_assessment"
         persist()
-        packet = assessment_input(settings, candidate, document, protocol, progress["completed_parts"])
+        packet = assessment_input(settings, candidate, document, protocol, progress["completed_parts"], cited)
         if progress.get("assessment_comparison"):
             parsed = ModelComparison.model_validate(progress["assessment_comparison"])
             validate_model_comparison(parsed, document, packet["source_windows"])

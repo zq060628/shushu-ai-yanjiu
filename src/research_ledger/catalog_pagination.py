@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from types import SimpleNamespace
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -11,7 +12,9 @@ from .catalog_projection_v1 import value_hash
 from .catalog_storage import ensure_projection
 from .db import DiscoveryJob, Document, DocumentCatalog
 from .document_catalog import DocumentCatalogEntry, document_catalog
+from .research_index import work_groups
 from .services import DomainError
+from .source_identity import identifier_audit
 
 CatalogSource = Literal[
     "all",
@@ -49,6 +52,7 @@ class DirectoryEntry(BaseModel):
     imported_at: str
     metadata_hash: str
     content: dict[str, str]
+    work_id: str | None = None
 
 
 class CatalogDirectory(BaseModel):
@@ -90,30 +94,43 @@ def catalog_index(session, project_id, discovery_id=None):
         if not isinstance(scope_ids, list) or not all(isinstance(item, str) for item in scope_ids):
             raise DomainError("catalog_scope_invalid", 422)
     ensure_projection(session, project_id, scope_ids)
+    fields = (*INDEX_FIELDS, "doi", "arxiv_id", "full_text_url")
     sqlite = session.get_bind().dialect.name == "sqlite"
     projection = (
-        [func.json_extract(DocumentCatalog.content, *("$." + key for key in INDEX_FIELDS))]
+        [func.json_extract(DocumentCatalog.content, *("$." + key for key in fields))]
         if sqlite
-        else [DocumentCatalog.content[(key,)] for key in INDEX_FIELDS]
+        else [DocumentCatalog.content[(key,)] for key in fields]
     )
     statement = (
-        select(DocumentCatalog.id, DocumentCatalog.imported_at, DocumentCatalog.metadata_hash, *projection)
+        select(DocumentCatalog.id, DocumentCatalog.imported_at, DocumentCatalog.metadata_hash, DocumentCatalog.external_id, *projection)
         .join(Document, Document.id == DocumentCatalog.id)
         .where(Document.project_id == project_id)
         .order_by(DocumentCatalog.imported_at, DocumentCatalog.id)
     )
     if scope_ids is not None:
         statement = statement.where(Document.id.in_(scope_ids))
-    rows = []
+    rows, papers = [], []
     for row in session.execute(statement):
-        metadata = json.loads(row[3]) if sqlite else list(row[3:])
+        metadata = json.loads(row[4]) if sqlite else list(row[4:])
         # Search strings have defined semantics; malformed legacy scalars remain
         # visible in detail but are not converted into imaginary title/date text.
         content = {
             key: value if isinstance(value, str) else ""
-            for key, value in zip(INDEX_FIELDS, metadata, strict=True)
+            for key, value in zip(fields, metadata, strict=True)
         }
-        rows.append({"id": row[0], "imported_at": row[1], "metadata_hash": row[2], "content": content})
+        item = {"id": row[0], "imported_at": row[1], "metadata_hash": row[2],
+                "content": {key: content[key] for key in INDEX_FIELDS}}
+        rows.append(item)
+        if (content["kind"] in {"paper", "technical_report"}
+                and content["text_kind"] in {"abstract", "full_text"}
+                and identifier_audit(content, row[3])["status"] != "conflict"):
+            papers.append(SimpleNamespace(id=row[0], external_id=row[3], content=content, item=item))
+    # Only collapse the display. Each immutable record remains addressable by its original evidence ID.
+    for group in work_groups(papers):
+        if len(group) > 1:
+            primary = max(group, key=lambda d: (d.content["text_kind"] == "full_text", d.item["imported_at"], d.id))
+            for paper in group:
+                paper.item["work_id"] = primary.id
     return rows
 
 
@@ -125,6 +142,7 @@ def catalog_page(
     page_size=30,
     q="",
     source="all",
+    grouped=False,
     discovery_id=None,
     expected_revision=None,
 ):
@@ -133,6 +151,8 @@ def catalog_page(
     index = catalog_index(session, project_id, discovery_id)
     query = q.strip().lower()
     revision = catalog_revision(index, project_id, discovery_id, query, source)
+    if grouped:
+        revision = value_hash([revision, "grouped"])
     if expected_revision is not None and expected_revision != revision:
         raise DomainError("catalog_scope_changed", 409)
     filtered = []
@@ -149,7 +169,12 @@ def catalog_page(
         )
         haystack = " ".join(content[key] for key in ("title", "published_on", "url")).lower()
         if kind_matches and query in haystack:
-            filtered.append(row["id"])
+            filtered.append(row.get("work_id", row["id"]) if grouped else row["id"])
+    scope_ids = sorted(row["id"] for row in index)
+    if grouped:
+        index = [row for row in index if row.get("work_id", row["id"]) == row["id"]]
+        included = set(filtered)
+        filtered = [row["id"] for row in index if row["id"] in included]
     total = len(filtered)
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)
@@ -161,7 +186,7 @@ def catalog_page(
         # return a changed/deleted source under the older revision or filter.
         raise DomainError("catalog_scope_changed", 409)
     return CatalogPage(
-        scope_ids_revision=value_hash(sorted(row["id"] for row in index)),
+        scope_ids_revision=value_hash(scope_ids),
         items=items,
         page=page,
         page_size=page_size,

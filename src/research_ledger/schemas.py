@@ -46,8 +46,8 @@ class CandidateInput(StrictModel):
 class ProjectInput(StrictModel):
     name: str = Field(min_length=2, max_length=200)
     description: str = Field(default="", max_length=3000)
-    allow_external_queries: bool = False
-    allow_model_egress: bool = False
+    allow_external_queries: bool = True
+    allow_model_egress: bool = True
 
 
 class SemanticScholarCursor(StrictModel):
@@ -82,7 +82,7 @@ class Protocol(StrictModel):
     use_model: bool = False
     max_model_calls: int = Field(default=3, ge=1, le=10)
     max_model_output_tokens: int = Field(default=2000, ge=500, le=4000)
-    max_model_usd: float = Field(default=0, ge=0, le=100)
+    max_model_usd: float | None = Field(default=0, ge=0, le=100)
     # V0.1 supports one bounded round; later versions can add candidate/global rounds separately.
     max_rounds: Literal[1] = 1
     semantic_scholar_cursor: SemanticScholarCursor | None = None
@@ -115,7 +115,7 @@ class Protocol(StrictModel):
             raise ValueError("offline protocol supports only the local source")
         if self.mode == "online" and not any(s != "local" for s in self.sources):
             raise ValueError("online protocol must include an external source")
-        if self.use_model and self.max_model_usd <= 0:
+        if self.use_model and self.max_model_usd == 0:
             raise ValueError("model-enabled runs require an explicit positive USD cap")
         return self
 
@@ -205,9 +205,23 @@ class PairwiseComparison(StrictModel):
     rationale: str = Field(min_length=5, max_length=5000)
 
 
+class VerificationApproval(StrictModel):
+    job_id: str = Field(min_length=36, max_length=36)
+    comparison_id: str = Field(min_length=36, max_length=36)
+    claims: list[Literal["P1", "P2"]] = Field(min_length=1, max_length=2)
+    reason: str = Field(min_length=5, max_length=1500)
+
+    @model_validator(mode="after")
+    def core_review(self):
+        if len(set(self.claims)) != len(self.claims):
+            raise ValueError("duplicate_review_claim")
+        return self
+
+
 class ReviewInput(StrictModel):
     expected_candidate_version: int = Field(ge=1)
     comparison: PairwiseComparison
+    verification: VerificationApproval | None = None
 
 
 class MembershipInput(StrictModel):

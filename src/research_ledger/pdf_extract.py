@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 
-MAX_PDF_BYTES = 20 * 1024 * 1024
+MAX_PDF_BYTES = 64 * 1024 * 1024
 _MAX_RESULT = 8 * 1024 * 1024
 _MEMORY_BYTES = 512 * 1024 * 1024
 _CPU_SECONDS = 20
@@ -96,18 +96,27 @@ def _posix_limits():
         resource.setrlimit(resource_type, (limit, limit))
 
 
-def _extract(raw, text_limit):
+def _extract(raw, text_limit, parser):
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
 
     from research_ledger.document_sections import pdf_sections
 
-    reader = PdfReader(BytesIO(raw))
-    if reader.is_encrypted:
-        raise ValueError("encrypted_pdf")
-    page_count = len(reader.pages)
+    if parser == "pdfium":
+        import pypdfium2 as pdfium
+
+        reader = pdfium.PdfDocument(raw)
+        page_count = len(reader)
+    else:
+        reader = PdfReader(BytesIO(raw))
+        if reader.is_encrypted:
+            raise ValueError("encrypted_pdf")
+        page_count = len(reader.pages)
     if page_count > 300:
         raise ValueError("page_limit_exceeded")
+    if parser.startswith("table-layout:"):
+        page = reader.pages[int(parser.split(":")[1]) - 1]
+        return {"layout": page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)[:text_limit]}
     offset = 0
     parts, segments, page_records = [], [], []
     truncated = False
@@ -117,7 +126,14 @@ def _extract(raw, text_limit):
             truncated = True
             continue
         try:
-            text = reader.pages[i].extract_text() or ""
+            if parser == "pdfium":
+                page = reader[i]
+                try:
+                    text = page.get_textpage().get_text_bounded().replace("\r\n", "\n")
+                finally:
+                    page.close()
+            else:
+                text = reader.pages[i].extract_text() or ""
             status = "text" if len(text.strip()) >= 40 else "sparse_text" if text.strip() else "no_text"
         except (PyPdfError, ValueError, KeyError, TypeError, OverflowError, NotImplementedError):
             text, status = "", "extraction_failed"
@@ -152,11 +168,14 @@ def _extract(raw, text_limit):
             ],
         },
         "truncated": truncated,
-        "navigation": pdf_sections(reader, text, segments),
+        "parser": parser,
+        "navigation": pdf_sections(reader, text, segments) if parser == "pypdf" else {
+            "method": "pdf_bookmarks", "status": "unavailable", "entries": [], "truncated": False
+        },
     }
 
 
-def _worker(source_root, site_packages, text_limit, output):
+def _worker(source_root, site_packages, text_limit, output, parser):
     logging.disable(logging.CRITICAL)
     try:
         if os.name != "nt":
@@ -170,7 +189,7 @@ def _worker(source_root, site_packages, text_limit, output):
         raise ValueError("document_size_limit")
     sys.path[:0] = [source_root, site_packages]
     try:
-        payload = _extract(raw, int(text_limit))
+        payload = _extract(raw, int(text_limit), parser)
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except ValueError as error:
         code = str(error) if str(error) in _INPUT_ERRORS else "pdf_parse_failed"
@@ -183,6 +202,21 @@ def _worker(source_root, site_packages, text_limit, output):
 
 
 def extract_pdf(raw, text_limit):
+    try:
+        return _run_parser(raw, text_limit, "pypdf")
+    except ValueError as error:
+        if str(error) not in {"pdf_parse_failed", "pdf_parse_timeout", "no_extractable_text_ocr_required"}:
+            raise
+    # Start fresh under the same process, memory, time, and page limits.
+    return _run_parser(raw, text_limit, "pdfium")
+
+
+def table_layout(raw, page):
+    """Recover column gaps for a single page under the usual isolated PDF worker limits."""
+    return _run_parser(raw, 50000, f"table-layout:{page}")["layout"]
+
+
+def _run_parser(raw, text_limit, parser):
     if len(raw) > MAX_PDF_BYTES:
         raise ValueError("document_size_limit")
     if not _SLOT.acquire(blocking=False):
@@ -201,6 +235,7 @@ def extract_pdf(raw, text_limit):
                 sysconfig.get_path("purelib"),
                 str(text_limit),
                 str(result_path),
+                parser,
             ]
             environment = {
                 key: value

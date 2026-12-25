@@ -1,18 +1,21 @@
 "use strict";
 const accessState = { mode: "login", busy: false, revision: 0, clearing: false, signingOut: false };
-const accessRoles = { owner: "课题所有者", reviewer: "复核成员", viewer: "只读成员" };
-const accessRoleHelp = {
-  owner: "管理课题和成员、发起调研；自己创建的候选仍需其他成员独立复核。",
-  reviewer: "参与证据复核；只有符合独立复核要求时，才能提交正式判断。",
-  viewer: "查看课题材料、候选和证据记录。修改操作由有权限的成员完成。",
-};
-
 function accessError(id, message = "") {
   $(id).textContent = message;
   $(id).hidden = !message;
 }
 
+function setPasswordVisible(visible) {
+  $("#account-password").type = visible ? "text" : "password";
+  $("#toggle-password").setAttribute("aria-pressed", String(visible));
+}
+
+$("#toggle-password").addEventListener("click", () => {
+  setPasswordVisible($("#account-password").type === "password");
+});
+
 function clearPasswords() {
+  setPasswordVisible(false);
   $("#account-password").value = "";
   $("#account-confirm-password").value = "";
   $("#migration-token").value = "";
@@ -21,14 +24,15 @@ function clearPasswords() {
 function setAccessMode(mode, busy = false) {
   accessState.mode = mode;
   const registering = mode === "register";
-  $("#account-title").textContent = registering ? "创建账号" : "登录研究工作空间";
+  $("#account-title").textContent = registering ? "创建账号" : "登录鼠鼠爱研究";
   $("#account-register-fields").hidden = !registering;
+  $("#account-password-help").hidden = !registering;
   $("#account-password").autocomplete = registering ? "new-password" : "current-password";
   $("#account-mode-prompt").textContent = registering ? "已经有账号？" : "还没有账号？";
   $("#toggle-account-mode").textContent = registering ? "返回登录" : "创建账号";
   $("#toggle-account-mode").disabled = busy;
   $("#connect").disabled = busy;
-  $("#connect").textContent = busy ? "正在验证身份…" : registering ? "注册并登录" : "登录";
+  $("#connect").textContent = busy ? "正在登录…" : registering ? "注册并登录" : "登录";
 }
 
 function resetAccess() {
@@ -43,46 +47,29 @@ function resetAccess() {
   $("#login-form").reset();
   $("#account-migration").open = false;
   setAccessMode("login");
-  $("#enter-workspace").disabled = false;
   $("#change-credential").disabled = false;
   $("#reload-projects").hidden = true;
   $("#credentials-stage").hidden = false;
   $("#project-access-stage").hidden = true;
-  $("#access-project").replaceChildren();
   $("#verified-member-name").textContent = "";
   $("#member-initial").textContent = "";
-  $("#access-project-detail").replaceChildren();
-  $("#access-step-1").setAttribute("aria-current", "step");
-  $("#access-step-2").removeAttribute("aria-current");
   accessError("#login-error");
   accessError("#access-error");
-  window.updateShushuAssistant?.();
-}
-
-function renderAccessProject() {
-  const p = state.projects.find((p) => p.id === $("#access-project").value);
-  const node = $("#access-project-detail");
-  node.replaceChildren();
-  $("#access-project").disabled = !p;
-  if (!p) {
-    node.append(
-      el("b", "当前还没有加入课题"),
-      el("p", "请课题所有者添加你的成员身份，或进入工作台创建自己的课题。"),
-    );
-    $("#enter-workspace").textContent = "进入工作台，创建课题 →";
-    return;
-  }
-  node.append(
-    el("span", accessRoles[p.member_role] || "课题成员", "access-role"),
-    el("p", accessRoleHelp[p.member_role] || "具体操作由课题成员权限控制。"),
-  );
-  if (p.config.description) node.append(el("p", p.config.description, "access-project-description"));
-  $("#enter-workspace").textContent = "进入课题工作台 →";
+  IdeaWorkspace.onView(null);
+  state.model = null;
+  state.documents = [];
+  document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+  $("#modal-body").replaceChildren();
+  $("#idea-host").replaceChildren();
+  $("#idea-setup").replaceChildren();
+  $("#workspace").hidden = true;
+  $("#login").hidden = false;
+  document.body.classList.remove("connected");
+  showNotice("");
 }
 
 async function loadAccessProjects() {
   const revision = accessState.revision;
-  $("#enter-workspace").disabled = true;
   $("#change-credential").disabled = true;
   $("#reload-projects").hidden = true;
   accessError("#access-error");
@@ -90,18 +77,9 @@ async function loadAccessProjects() {
     const projects = await api("/api/projects");
     if (revision !== accessState.revision) return;
     state.projects = projects;
-    $("#access-project").replaceChildren(
-      ...projects.map((p) => {
-        const option = el("option", p.name);
-        option.value = p.id;
-        return option;
-      }),
-    );
     const requested = new URLSearchParams(location.search).get("project");
-    $("#access-project").value = projects.find((p) => p.id === requested)?.id || projects.at(-1)?.id || "";
-    renderAccessProject();
-    $("#enter-workspace").disabled = false;
-    (projects.length ? $("#access-project") : $("#enter-workspace")).focus();
+    state.project = projects.find((p) => p.id === requested)?.id || projects.at(-1)?.id || null;
+    await enterWorkspace();
   } catch (error) {
     if (revision === accessState.revision) {
       accessError("#access-error", "已登录，读取课题失败。可重试获取课题。");
@@ -122,8 +100,6 @@ function acceptAccountSession(me) {
   $("#member-initial").textContent = Array.from(me.name)[0] || "研";
   $("#credentials-stage").hidden = true;
   $("#project-access-stage").hidden = false;
-  $("#access-step-1").removeAttribute("aria-current");
-  $("#access-step-2").setAttribute("aria-current", "step");
   return loadAccessProjects();
 }
 
@@ -138,9 +114,14 @@ async function accountLoginRequest(path, data) {
       options.method = "POST";
       options.body = JSON.stringify(data);
     }
-    const identity = await sendApi(path, options);
+    const identity = await api(path, options);
     if (revision !== accessState.revision) return;
     if (identity) {
+      if (data && $("#remember-password").checked && window.PasswordCredential && navigator.credentials?.store) {
+        const credential = new PasswordCredential({ id: data.username, password: data.password });
+        // Declining the browser's save prompt must not block sign-in.
+        navigator.credentials.store(credential).catch(() => {});
+      }
       clearPasswords();
       await acceptAccountSession(identity);
     }
@@ -177,8 +158,8 @@ $("#login-form").addEventListener("submit", async (e) => {
     $("#account-username").focus();
     return;
   }
-  if (length < (registering ? 15 : 1) || length > 128) {
-    accessError("#login-error", registering ? "请输入 15–128 个字符的密码。" : "请填写密码。");
+  if (length < (registering ? 8 : 1)) {
+    accessError("#login-error", registering ? errors.registration_password_too_short : "请填写密码。");
     $("#account-password").focus();
     return;
   }
@@ -190,14 +171,8 @@ $("#login-form").addEventListener("submit", async (e) => {
   const data = { username, password };
   if (registering) {
     const displayName = $("#account-display-name").value.trim();
-    const binding = $("#account-migration").open;
-    const migrationToken = binding ? $("#migration-token").value.trim() : "";
-    if (binding && !migrationToken) {
-      accessError("#login-error", "请填写原访问令牌以绑定已有身份。");
-      $("#migration-token").focus();
-      return;
-    }
-    if (displayName && !binding) data.display_name = displayName;
+    const migrationToken = $("#account-migration").open ? $("#migration-token").value.trim() : "";
+    if (displayName && !migrationToken) data.display_name = displayName;
     if (migrationToken) data.migration_token = migrationToken;
   }
   await accountLoginRequest(registering ? "/api/auth/register" : "/api/auth/login", data);
@@ -205,24 +180,11 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 $("#reload-projects").addEventListener("click", loadAccessProjects);
 
-$("#project-access-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (accessState.busy) return;
+async function enterWorkspace() {
   accessState.busy = true;
   accessError("#access-error");
-  $("#enter-workspace").disabled = true;
   $("#change-credential").disabled = true;
-  $("#enter-workspace").textContent = "正在打开课题…";
-  state.project = $("#access-project").value || null;
   const revision = accessState.revision;
-  $("#project").replaceChildren(
-    ...state.projects.map((p) => {
-      const o = el("option", p.name);
-      o.value = p.id;
-      return o;
-    }),
-  );
-  $("#project").value = state.project || "";
   try {
     await refresh();
     if (revision !== accessState.revision) return;
@@ -230,30 +192,21 @@ $("#project-access-form").addEventListener("submit", async (e) => {
     $("#workspace").hidden = false;
     document.body.classList.add("connected");
     state.workspaceEntered = true;
-    window.updateShushuAssistant?.();
-    window.updatePendingRequestBadge?.();
     showNotice("");
-    const candidate = new URLSearchParams(location.search).get("candidate");
-    if (candidate && state.candidates.some((c) => c.id === candidate)) {
-      changeView("opportunities");
-      await loadCard(candidate);
-    }
-    if (revision !== accessState.revision) return;
-    $("#workspace-title").setAttribute("tabindex", "-1");
-    $("#workspace-title").focus();
+    if (state.project) $("#idea-host .idea-start-form textarea")?.focus({ preventScroll: true });
+    else $("#new-thread").focus();
     window.scrollTo(0, 0);
   } catch (error) {
     if (revision === accessState.revision)
       accessError("#access-error", error.message + " 可重试，或更换账号。");
+      $("#reload-projects").hidden = false;
   } finally {
     if (revision === accessState.revision) {
       accessState.busy = false;
-      $("#enter-workspace").disabled = false;
       $("#change-credential").disabled = false;
-      renderAccessProject();
     }
   }
-});
+}
 
 function clearAccountSession() {
   accessState.clearing = true;
@@ -275,7 +228,7 @@ async function signOutAccount() {
   $("#logout").disabled = true;
   $("#change-credential").disabled = true;
   try {
-    await sendApi("/api/auth/logout", { method: "POST" });
+    await api("/api/auth/logout", { method: "POST" });
     clearAccountSession();
   } catch (error) {
     if (error.code === "account_session_changed") clearAccountSession();
@@ -291,7 +244,6 @@ async function signOutAccount() {
   }
 }
 
-$("#access-project").addEventListener("change", renderAccessProject);
 $("#change-credential").addEventListener("click", signOutAccount);
 $("#logout").addEventListener(
   "click",
@@ -326,7 +278,7 @@ async function checkAccessService() {
     if (result.status === "ready") {
       badge.textContent = result.warnings?.length ? "服务就绪 · 任务等待较久" : "服务就绪";
       badge.className = "available";
-      badge.title = "数据库、原文存储和调研执行服务已通过检查。外部来源与模型需在课题中单独配置。";
+      badge.title = "数据库、原文存储和调研执行服务已通过检查。同一所有者的独立课题共用模型，联网和外发权限按课题设置。";
     } else {
       const checks = result.checks || {};
       const issue =
@@ -349,4 +301,4 @@ async function checkAccessService() {
 }
 checkAccessService();
 
-void accountLoginRequest("/api/auth/session");
+document.addEventListener("DOMContentLoaded", () => accountLoginRequest("/api/auth/session"));

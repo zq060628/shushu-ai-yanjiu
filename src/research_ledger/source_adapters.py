@@ -7,6 +7,7 @@ from xml.etree import ElementTree
 
 import httpx
 
+from . import researchstudio_sources as studio
 from .db import digest, now
 from .model import chat_client
 from .providers import SearchResult
@@ -34,6 +35,8 @@ def search_additional(settings, transport, source, query, protocol):
         from .semantic_sources import search_semantic
 
         return search_semantic(settings, transport, query, protocol, details)
+    elif source in studio.SOURCES:
+        url, params = studio.request_page(source, query, protocol, details)
     elif source == "arxiv":
         from .arxiv_query import QUERY_VERSION, QueryError, compile_query
 
@@ -90,6 +93,8 @@ def search_additional(settings, transport, source, query, protocol):
         with chat_client(25, transport, True) as client:
             response = client.get(url, params=params, headers=headers)
         details["http_status"] = response.status_code
+        if source == "dblp" and response.status_code == 202 and "text/html" in response.headers.get("content-type", ""):
+            return SearchResult("access_challenge", details=details)
         if response.status_code != 200:
             return SearchResult(
                 "rate_limited" if response.status_code in {429, 403} else "http_error",
@@ -169,6 +174,8 @@ def search_additional(settings, transport, source, query, protocol):
             )
             return SearchResult("succeeded", docs, details)
         data = response.json()
+        if source in studio.SOURCES:
+            return studio.parse_page(source, data, protocol, details)
         records = data.get("web", {}).get("results", []) if source == "web" else data["items"]
         docs, missing, undated = [], 0, 0
         for item in records[:limit]:

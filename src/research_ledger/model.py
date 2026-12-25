@@ -229,11 +229,26 @@ def post_chat_completion(settings, body, transport=None, *, sleep=time.sleep, at
 
     transport = model_transport(settings, transport)
     endpoint = approved_model_endpoint(settings, settings.llm_base_url)
+    # Keep the reservation and audit payload intact. Adapt only the wire request.
+    host = urlsplit(endpoint).hostname
+    headers = {"Authorization": f"Bearer {settings.llm_api_key}"}
+    if host == "api.openai.com":
+        body = body.copy()
+        if "max_tokens" in body:
+            body["max_completion_tokens"] = body.pop("max_tokens")
+        if settings.llm_model.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
+            body.pop("temperature", None)
+    elif host == "api.anthropic.com":
+        headers["anthropic-version"] = "2023-06-01"
+    elif host == "api.moonshot.cn" and settings.llm_model.startswith("kimi-"):
+        body = {k: v for k, v in body.items() if k != "temperature"}
+    elif host == "dashscope.aliyuncs.com" and settings.llm_model.startswith("qwen"):
+        body = {**body, "enable_thinking": False}
     try:
         with chat_client(60, transport, not settings.team_deployment) as client:
             response = client.post(
                 endpoint.rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {settings.llm_api_key}"},
+                headers=headers,
                 json=body,
             )
         record.update(outcome=f"http_{response.status_code}", finished_at=now())

@@ -20,6 +20,7 @@ MAX_TOTAL = 256 * 1024 * 1024
 MAX_FILES = 2000
 MANIFEST = "release-manifest.json"
 ROOT_FILES = {"pyproject.toml", "uv.lock", "alembic.ini"}
+WORKSPACE_FILES = {"README.md", "多智能体科研空白发现方案.md", "打开工作台.cmd"}
 VENDOR_WHEELS = {
     "vendor/pypdf-6.1.3-py3-none-any.whl",
     "vendor/pypdf-7.1.1-py3-none-any.whl",
@@ -39,6 +40,7 @@ SCRIPT_FILES = {
     "service-host.ps1",
     "service-task.ps1",
 }
+# Accept archived V1 manuals on restore. New packages ship the current root guides.
 DOC_FOLDERS = ("docs", "design")
 DOC_FILES = {
     "release_bundle.md",
@@ -94,7 +96,7 @@ def included(name):
     if not safe_name(name):
         return False
     p = PurePosixPath(name)
-    if name in ROOT_FILES or name == "README.md":
+    if name in ROOT_FILES or name in WORKSPACE_FILES or name == "src/research_ledger/RESEARCH_PLANNING_LICENSES.txt":
         return True
     if len(p.parts) == 2:
         if p.parts[0] == "scripts":
@@ -105,6 +107,10 @@ def included(name):
             return name in VENDOR_WHEELS or p.name == "README.md"
     if "__pycache__" in p.parts:
         return False
+    if p.parent.as_posix() == "src/research_ledger/static/vendor/pdfjs":
+        return p.suffix in {".mjs", ".pfb"} or p.name in {"LICENSE", "LICENSE_FOXIT"}
+    if p.parent.as_posix() == "src/research_ledger/static/vendor/tesseract":
+        return p.name in {"eng.traineddata.gz", "tesseract-core.asm.js", "LICENSE", "NOTICE"}
     if p.parts[:2] == ("src", "research_ledger"):
         return (len(p.parts) == 3 and p.suffix == ".py") or (
             len(p.parts) >= 4 and p.parts[2] == "static" and p.suffix in {".js", ".css", ".html", ".svg", ".png", ".mp4"}
@@ -138,16 +144,8 @@ def pdf_wheel(project_config):
 def source_files(root):
     root = plain_path(root)
     wheel = pdf_wheel(tomllib.loads(plain_path(root / "pyproject.toml").read_text(encoding="utf-8")))
-    names = set(ROOT_FILES) | {wheel}
-    if (root / "README.md").is_file():
-        names.add("README.md")
+    names = ROOT_FILES | WORKSPACE_FILES | {wheel}
     names |= {"scripts/" + name for name in SCRIPT_FILES}
-    names |= {
-        f"{folder}/{name}"
-        for folder in DOC_FOLDERS
-        for name in DOC_FILES
-        if (root / folder / name).exists()
-    }
     for folder in ("src/research_ledger", "migrations", "vendor"):
         start = plain_path(root / folder)
         for parent, directories, files in os.walk(start, followlinks=False):

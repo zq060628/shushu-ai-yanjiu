@@ -1,6 +1,5 @@
 """Research execution contracts and deterministic completeness gates, not novelty scores."""
 
-import math
 from typing import Literal
 from unicodedata import category
 from urllib.parse import urlsplit
@@ -53,28 +52,6 @@ class IntervalDecision(Contract):
         elif self.threshold is None or self.lower_margin is not None or self.upper_margin is not None:
             raise ValueError("Directional and noninferiority decisions require only a threshold")
         return self
-
-
-def classify_interval(decision, low, high):
-    """Classify a supplied interval under a proposed rule; never certify the interval."""
-    if not math.isfinite(low) or not math.isfinite(high) or low > high:
-        raise ValueError("invalid_interval")
-    if decision.goal == "equivalence":
-        if low > decision.lower_margin and high < decision.upper_margin:
-            return "support"
-        if high < decision.lower_margin or low > decision.upper_margin:
-            return "refute"
-    elif decision.direction == "higher":
-        if low > decision.threshold:
-            return "support"
-        if high < decision.threshold:
-            return "refute"
-    else:
-        if high < decision.threshold:
-            return "support"
-        if low > decision.threshold:
-            return "refute"
-    return "inconclusive"
 
 
 def interval_decision_text(decision):
@@ -176,6 +153,10 @@ class ExperimentPlan(Contract):
     steps: list[str] = Field(default_factory=list, max_length=12)
     stop_rule: str = Field(default="", max_length=1500)
     hypothesis_failure_condition: str = Field(default="", max_length=1500)
+    ablation: str = Field(default="", max_length=1000, exclude_if=lambda v: not v)
+    generalization: str = Field(default="", max_length=1000, exclude_if=lambda v: not v)
+    robustness: str = Field(default="", max_length=1000, exclude_if=lambda v: not v)
+    fallback: str = Field(default="", max_length=1000, exclude_if=lambda v: not v)
     unresolved_prerequisites: list[str] = Field(default_factory=list, max_length=12)
     inference: InferencePlan = Field(default_factory=InferencePlan)
     # A generated parameter choice is a proposed pilot design, never an observed result.

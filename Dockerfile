@@ -6,6 +6,8 @@ COPY vendor ./vendor
 COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-wqy-zenhei \
+    && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir uv==0.12.9 && uv sync --frozen --no-dev --no-editable
 RUN useradd --create-home ledger && mkdir /app/data && chown -R ledger:ledger /app
 USER ledger

@@ -437,6 +437,10 @@ def handoff_bundle(session, project_id, candidate_id, expected_version):
             },
         },
     )
+    return zip_files(files)
+
+
+def zip_files(files):
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, raw in sorted(files.items()):

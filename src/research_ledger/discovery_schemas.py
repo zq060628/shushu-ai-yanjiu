@@ -57,12 +57,13 @@ class DiscoveryInput(StrictModel):
     max_requests: int = Field(default=12, ge=1, le=120)
     max_papers: int = Field(default=16, ge=2, le=24)
     max_candidates: int = Field(default=3, ge=1, le=3)
-    max_model_calls: int = Field(default=14, ge=1, le=16)
-    max_usd: float = Field(default=2, gt=0, le=20)
+    max_model_calls: int | None = Field(default=None, ge=1, le=16)
+    max_usd: float | None = Field(default=None, gt=0, le=20)
     max_pages: int = Field(default=1, ge=1, le=5)
-    read_full_text: bool = False
+    read_full_text: bool = True
     fetch_local_full_text: bool = False
-    max_full_texts: int = Field(default=4, ge=0, le=24)
+    # Accept old job snapshots without carrying their per-paper cap into a new run.
+    max_full_texts: int | None = Field(default=None, exclude=True)
     inspect_repositories: bool = False
     max_repositories: int = Field(default=2, ge=0, le=6)
     citation_hops: int = Field(default=0, ge=0, le=2)
@@ -115,9 +116,9 @@ class DiscoveryInput(StrictModel):
         if self.comparison_reading == "segmented" and self.mode != "discover":
             raise ValueError("segmented_reading_requires_discover_mode")
         if self.fetch_local_full_text and (
-            self.sources != ["local"] or not self.read_full_text or self.max_full_texts < 1
+            self.sources != ["local"] or not self.read_full_text
         ):
-            raise ValueError("local_fulltext_requires_local_source_and_positive_read_limit")
+            raise ValueError("local_fulltext_requires_local_source_and_reading")
         if self.scope_reply and self.analysis_strategy == "single_pass_baseline":
             raise ValueError("Frozen baseline does not accept scope follow-up")
         if self.date_from > self.date_to:

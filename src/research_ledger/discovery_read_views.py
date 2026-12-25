@@ -64,7 +64,7 @@ def discovery_records_view(session, project_id, records, *, include_reading_step
                     **projected,
                     "recorded_counter_obligations": item.get("counter_obligations"),
                     "counter_obligations": counter_obligations(
-                        SimpleNamespace(attempts=record.get("attempts", [])),
+                        SimpleNamespace(attempts=record.get("attempts", []), result=record["result"]),
                         item,
                         [
                             document_id

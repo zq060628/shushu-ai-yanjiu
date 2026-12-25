@@ -34,8 +34,8 @@ class ResumeInput(StrictModel):
 def limits(job):
     value = (job.result or {}).get("resume_limits", {})
     return {
-        "max_model_calls": int(value.get("max_model_calls", job.request.get("max_model_calls", 14))),
-        "max_usd": float(value.get("max_usd", job.request.get("max_usd", 2))),
+        "max_model_calls": value.get("max_model_calls", job.request.get("max_model_calls")),
+        "max_usd": value.get("max_usd", job.request.get("max_usd")),
     }
 
 
@@ -48,12 +48,12 @@ def budget_paused(job):
     )
 
 
-def _contract(settings, job):
+def _contract(session, settings, job):
     recorded = job.result.get("execution_contract")
     if not valid_contract(recorded):
         raise DomainError("resume_contract_unavailable", 409)
     current = make_contract(
-        settings, job.project_id, DiscoveryInput.model_validate(job.request), job.result.get("intake")
+        settings, job.project_id, DiscoveryInput.model_validate(job.request), job.result.get("intake"), session=session
     )
     if any(recorded[field] != current[field] for field in FIELDS):
         raise DomainError("resume_execution_conditions_changed", 409)
@@ -101,7 +101,7 @@ def check(session, settings, job):
     if job.error in {"provider_cost_exceeded_reservation", "execution_contract_invalid"}:
         raise DomainError("resume_requires_manual_review", 409)
     _check_bindings(session, job)
-    return _contract(settings, job)
+    return _contract(session, settings, job)
 
 
 def plan(session, settings, job):
@@ -153,17 +153,17 @@ def resume(session, settings, project_id, job_id, actor_id, data):
     soft_pause = budget_paused(job)
     before = limits(job)
     after = {
-        "max_model_calls": before["max_model_calls"] + data.additional_model_calls,
-        "max_usd": float(budget.money(before["max_usd"]) + budget.money(data.additional_usd)),
+        "max_model_calls": None if before["max_model_calls"] is None else before["max_model_calls"] + data.additional_model_calls,
+        "max_usd": None if before["max_usd"] is None else float(budget.money(before["max_usd"]) + budget.money(data.additional_usd)),
     }
     if (
-        len(job.calls or []) >= after["max_model_calls"]
+        after["max_model_calls"] is not None and len(job.calls or []) >= after["max_model_calls"]
         and job.request.get("mode") == "discover"
         and "call_budget" in (job.error or "")
     ):
         raise DomainError("resume_call_limit_insufficient", 409)
     if (
-        budget.money(job.reserved_usd or 0) >= budget.money(after["max_usd"])
+        after["max_usd"] is not None and budget.money(job.reserved_usd or 0) >= budget.money(after["max_usd"])
         and job.error == "model_cost_budget_exhausted"
     ):
         raise DomainError("resume_cost_limit_insufficient", 409)

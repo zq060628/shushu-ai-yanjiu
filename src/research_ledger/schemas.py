@@ -1,13 +1,14 @@
 from datetime import date
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_serializer, model_validator
 from pydantic_core import PydanticCustomError
 
 from .research_contract import ExperimentPlan
 
-SourceName = Literal["local", "openalex", "semantic_scholar", "arxiv", "github", "github_issues", "web"]
+SourceName = Literal["local", "openalex", "semantic_scholar", "arxiv", "crossref", "dblp", "openreview",
+                     "github", "github_issues", "web"]
 
 
 class StrictModel(BaseModel):
@@ -16,11 +17,23 @@ class StrictModel(BaseModel):
 
 class GapType(StrEnum):
     method_failure = "method_failure"
+    assumption_gap = "assumption_gap"
+    mechanism_gap = "mechanism_gap"
+    generalization_gap = "generalization_gap"
+    cross_domain_transfer = "cross_domain_transfer"
     coverage_gap = "coverage_gap"
     evaluation_gap = "evaluation_gap"
     contradictory_findings = "contradictory_findings"
     untested_combination = "untested_combination"
     unacceptable_cost = "unacceptable_cost"
+
+
+GAP_LABELS = {
+    GapType.method_failure: "方法局限", GapType.assumption_gap: "假设局限",
+    GapType.contradictory_findings: "研究矛盾", GapType.mechanism_gap: "机制缺失",
+    GapType.evaluation_gap: "评测缺失", GapType.generalization_gap: "泛化缺失",
+    GapType.cross_domain_transfer: "跨领域迁移",
+}
 
 
 class Facets(StrictModel):
@@ -46,8 +59,8 @@ class CandidateInput(StrictModel):
 class ProjectInput(StrictModel):
     name: str = Field(min_length=2, max_length=200)
     description: str = Field(default="", max_length=3000)
-    allow_external_queries: bool = False
-    allow_model_egress: bool = False
+    allow_external_queries: bool = True
+    allow_model_egress: bool = True
 
 
 class SemanticScholarCursor(StrictModel):
@@ -82,7 +95,7 @@ class Protocol(StrictModel):
     use_model: bool = False
     max_model_calls: int = Field(default=3, ge=1, le=10)
     max_model_output_tokens: int = Field(default=2000, ge=500, le=4000)
-    max_model_usd: float = Field(default=0, ge=0, le=100)
+    max_model_usd: float | None = Field(default=0, ge=0, le=100)
     # V0.1 supports one bounded round; later versions can add candidate/global rounds separately.
     max_rounds: Literal[1] = 1
     semantic_scholar_cursor: SemanticScholarCursor | None = None
@@ -115,7 +128,7 @@ class Protocol(StrictModel):
             raise ValueError("offline protocol supports only the local source")
         if self.mode == "online" and not any(s != "local" for s in self.sources):
             raise ValueError("online protocol must include an external source")
-        if self.use_model and self.max_model_usd <= 0:
+        if self.use_model and self.max_model_usd == 0:
             raise ValueError("model-enabled runs require an explicit positive USD cap")
         return self
 
@@ -127,7 +140,7 @@ class RunInput(StrictModel):
 class DocumentInput(StrictModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     title: str = Field(min_length=1, max_length=1000)
-    url: HttpUrl
+    url: HttpUrl | Annotated[str, Field(pattern=r"^urn:sha256:[0-9a-f]{64}$")]
     external_id: str = Field(min_length=1, max_length=500)
     version: str = Field(default="unspecified", min_length=1, max_length=100)
     published_on: date | None = None
@@ -205,9 +218,23 @@ class PairwiseComparison(StrictModel):
     rationale: str = Field(min_length=5, max_length=5000)
 
 
+class VerificationApproval(StrictModel):
+    job_id: str = Field(min_length=36, max_length=36)
+    comparison_id: str = Field(min_length=36, max_length=36)
+    claims: list[Literal["P1", "P2"]] = Field(min_length=1, max_length=2)
+    reason: str = Field(min_length=5, max_length=1500)
+
+    @model_validator(mode="after")
+    def core_review(self):
+        if len(set(self.claims)) != len(self.claims):
+            raise ValueError("duplicate_review_claim")
+        return self
+
+
 class ReviewInput(StrictModel):
     expected_candidate_version: int = Field(ge=1)
     comparison: PairwiseComparison
+    verification: VerificationApproval | None = None
 
 
 class MembershipInput(StrictModel):

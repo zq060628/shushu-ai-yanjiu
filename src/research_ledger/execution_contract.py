@@ -52,7 +52,7 @@ def prompt_version():
 
 
 def make_contract(
-    settings, project_id, request, intake, *, basis="enqueue", model_settings=None, source_settings=None
+    settings, project_id, request, intake, *, session, basis="enqueue", model_settings=None, source_settings=None
 ):
     # Configuration adapters depend on domain services; import at execution,
     # keeping the read-only projection free of a services/configuration cycle.
@@ -61,7 +61,7 @@ def make_contract(
     from .source_config import for_project as source_for_project
 
     if request.mode == "discover":
-        model = model_settings if model_settings is not None else model_for_project(settings, project_id)
+        model = model_settings if model_settings is not None else model_for_project(settings, project_id, session)
         endpoint = model.llm_base_url.rstrip("/")
         address = urlsplit(endpoint)
         if address.username or address.password or address.query or address.fragment:

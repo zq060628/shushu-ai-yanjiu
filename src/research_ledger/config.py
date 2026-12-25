@@ -11,7 +11,8 @@ class Settings(BaseSettings):
     port: int = 8765
     require_expiring_credentials: bool = False
     team_deployment: bool = False
-    allow_self_registration: bool | None = None
+    # Older launchers still read and update this flag. Registration is always open.
+    allow_self_registration: bool | None = True
     model_endpoint_allowlist: tuple[str, ...] = ()
     openalex_api_key: str = Field(default="", repr=False)
     github_token: str = Field(default="", repr=False)

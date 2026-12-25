@@ -11,7 +11,7 @@ from datetime import date
 from typing import Literal
 from types import SimpleNamespace
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from fastapi import APIRouter, Depends
 from pydantic import Field, ValidationError, model_validator
@@ -24,7 +24,7 @@ from .execution_lock import request_execution_lock
 from .model import model_transport, post_chat_completion, structured_output_options
 from .model_config import for_project, public_status
 from .providers import SearchProviders
-from .research_index import excerpts, rank_documents, tokens
+from .research_index import excerpts, rank_documents, title_key, tokens
 from .schemas import Protocol, StrictModel
 from .services import DomainError, import_document, require_member
 from .source_identity import ARXIV, identifier_audit
@@ -59,6 +59,12 @@ class ToolPlan(StrictModel):
     document_id: str | None = None
     user_question: str = Field(default="", max_length=400)
     conclusion: Literal["testable_question", "needs_experiment", "insufficient_evidence"] = "insufficient_evidence"
+
+    @property
+    def signature(self):
+        return digest({"action": self.action, "query": " ".join(self.query.lower().split()),
+                       "source": self.source if self.action == "search_public" else None,
+                       "document_id": self.document_id})
 
     @model_validator(mode="after")
     def arguments(self):
@@ -209,7 +215,7 @@ def enqueue(session, settings, project_id, actor_id, data):
             raise DomainError("model_egress_disabled_for_project", 403)
         if (data.allow_public_search or data.allow_full_text) and not project.config.get("allow_external_queries"):
             raise DomainError("external_queries_disabled_for_project", 403)
-        if not public_status(settings, project_id)["configured"]:
+        if not public_status(settings, project_id, session)["configured"]:
             raise DomainError("model_not_configured", 422)
         candidate = session.get(Candidate, str(data.candidate_id)) if data.candidate_id else None
         if data.candidate_id and (not candidate or candidate.project_id != project_id):
@@ -344,7 +350,7 @@ class AgentRunner:
             project = session.get(Project, row.project_id, populate_existing=True)
             if not project.config.get("allow_model_egress"):
                 raise DomainError("model_egress_disabled_for_project", 403)
-            configured = for_project(self.settings, row.project_id)
+            configured = for_project(self.settings, row.project_id, session)
             model_transport(configured, self.transport)
             available = self.library(session, row)
             previous = None
@@ -374,7 +380,7 @@ class AgentRunner:
                 update(session, row, ask); return
             if row.response.get("rounds_used", 0) >= data.max_rounds:
                 self.finish(session, row, "limited", "round_limit", "已达到补查轮数上限，最新问题及尚待核查事项已保留。"); return
-            signature = digest({"action": plan.action, "query": " ".join(plan.query.lower().split()), "source": plan.source if plan.action == "search_public" else None, "document_id": plan.document_id})
+            signature = plan.signature
             if any(a["signature"] == signature for a in row.response.get("actions", [])):
                 self.finish(session, row, "completed", "no_new_action", "没有新的有效补查行动，已停止重复查询。"); return
             def begin_tool(r):
@@ -395,16 +401,18 @@ class AgentRunner:
             update(session, row, end_tool)
             if self.stopped(session, row): return
 
-    def call(self, session, row, configured, content, data, *, schema=None, instruction=None, validator=None, max_calls=MAX_CALLS, stage="scientific_exploration_agent", max_tokens=6000):
+    def call(self, session, row, configured, content, data=None, *, schema=None, instruction=None, validator=None, validation_messages=None, max_calls=MAX_CALLS, stage="scientific_exploration_agent", max_tokens=6000):
         body = {**structured_output_options(configured), "model": configured.llm_model,
                 "temperature": 0.3, "max_tokens": max_tokens, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": (instruction or INSTRUCTION) + json.dumps(schema or decision_schema(content["supplied_sources"]), ensure_ascii=False)}, {"role": "user", "content": json.dumps(content, ensure_ascii=False)}]}
         try:
-            calls, _ = budget.reserve(session, row, AssistantTurn, body=body, max_calls=max_calls, max_usd=data.max_usd,
+            calls, _ = budget.reserve(session, row, AssistantTurn, body=body, max_calls=max_calls,
+                max_usd=data.max_usd if data is not None else None,
                 input_rate=configured.llm_input_usd_per_million, output_rate=configured.llm_output_usd_per_million,
                 entry={"stage": stage, "model": configured.llm_model})
         except budget.BudgetError as error:
-            self.finish(session, row, "limited", error.code, "已达到调用或预算限制，未发送下一次模型请求。"); return None
+            message = "课题预算不足，已暂停回复。" if error.code.startswith("project_") else "费用预留未通过，未发送下一次模型请求。"
+            self.finish(session, row, "limited", error.code, message); return None
         attempt = calls[-1]
         if self.stopped(session, row):
             budget.reconcile(session, row, attempt_id=attempt["attempt_id"], reserved_usd=attempt["reserved_usd"], actual_usd=0, detail={"not_sent": True, "reason": "stopped_before_send"})
@@ -437,7 +445,7 @@ class AgentRunner:
                 codes = {"unverified_quote", "unobserved_source", "incomplete_hypothesis_assessment", "ungrounded_assessment", "incomplete_answer",
                          "unknown_evidence_passage", "paper_fact_evidence_mismatch", "duplicate_clue_key", "conflict_requires_two_works",
                          "tool_requires_condition", "condition_already_resolved", "all_branch_pairs_required", "response_not_object"}
-                code = str(error) if str(error) in codes else "invalid_response"
+                code = str(error) if str(error) in codes or str(error) in (validation_messages or {}) else "invalid_response"
                 issues = [{"type": code}]
                 explanation = {"unverified_quote": "模型引文未能逐字匹配实际材料", "unobserved_source": "问题引用了未核实的来源", "incomplete_hypothesis_assessment": "竞争解释的证据判断不完整", "ungrounded_assessment": "证据判断没有关联有效来源", "incomplete_answer": "模型输出未完成"}.get(code, "模型响应未通过校验")
                 explanation = {"unknown_evidence_passage":"模型引用的节选编号或引文字段不符合要求",
@@ -445,6 +453,8 @@ class AgentRunner:
                     "duplicate_clue_key":"模型返回了重复线索编号","conflict_requires_two_works":"文献分歧未关联两篇不同工作",
                     "tool_requires_condition":"补查行动没有关联有效的待核实条件","condition_already_resolved":"补查行动关联的条件已解决",
                     "all_branch_pairs_required":"研究方向之间的对比不完整","response_not_object":"模型未返回要求的数据对象"}.get(code,explanation)
+                if validation_messages:
+                    explanation = validation_messages.get(code, explanation)
                 if isinstance(error,json.JSONDecodeError):
                     issues=[{"type":"invalid_json"}];explanation="模型返回内容不是完整有效的 JSON"
             budget.annotate(session, row, attempt["attempt_id"], {"validation_issues": issues})
@@ -491,6 +501,7 @@ class AgentRunner:
         require_member(session, row.project_id, row.actor_id, write=True)
         project = session.get(Project, row.project_id, populate_existing=True)
         docs, status = [], "succeeded"
+        coverage = {}
         try:
             if plan.action == "search_local":
                 terms = set(tokens(plan.query))
@@ -513,16 +524,37 @@ class AgentRunner:
                     return {"status": "not_allowed", "message": "本次探索未启用公开论文检索。", "documents": []}, []
                 protocol = Protocol(mode="online", sources=[plan.source], queries=[plan.query], date_from=date(1900,1,1), date_to=date.today(), max_results_per_query=3, max_requests=1, max_documents=3)
                 source_settings = source_config.for_project(self.settings, row.project_id)
-                result = (self.providers or SearchProviders(source_settings)).search(plan.source, plan.query, protocol)
+                result = None
+                if getattr(data, "yila", None):
+                    result = data.yila.search(plan.query, protocol, str(uuid5(UUID(row.request_id), plan.query)))
+                    coverage["yila_status"] = result.status
+                    coverage["credits_charged"] = result.details.get("credits_charged")
+                    coverage["replay"] = result.details.get("replay", False)
+                    if result.status != "succeeded" or not any(not d.provenance.get("metadata_only") for d in result.documents):
+                        coverage["direct_fallback"] = True
+                        if not session.get(Project, row.project_id, populate_existing=True).config.get("allow_external_queries"):
+                            return {"status": "not_allowed", "message": "联网权限已变更，停止补查。", "documents": []}, []
+                        result = None
+                if result is None:
+                    result = (self.providers or SearchProviders(source_settings)).search(plan.source, plan.query, protocol)
                 status = result.status
-                docs = [import_document(session, row.project_id, d) for d in result.documents[:3] if d.kind in {"paper", "technical_report"}]
+                coverage.update({k: result.details[k] for k in ("total_available", "truncated", "pagination_unknown",
+                            "missing_abstract_count", "source_incomplete", "unknown_date_count") if k in result.details})
+                papers = [d for d in result.documents[:3] if d.kind in {"paper", "technical_report"}
+                          and not d.provenance.get("metadata_only")]
+                if getattr(data, "cited_title", False):
+                    matched = [d for d in papers if title_key(d.title) == title_key(plan.query)]
+                    coverage["excluded_title_mismatch"] = len(papers) - len(matched)
+                    papers = matched
+                docs = [import_document(session, row.project_id, d) for d in papers]
                 session.commit()
         except Exception:
             session.rollback()
             return {"status": "tool_error", "message": "本次补查未成功，不能据此判断文献或证据不存在。", "documents": []}, []
         additions = [snapshot(d, plan.query or plan.target_gap) for d in docs if scientific(d)]
         message = f"{TOOL_NAMES[plan.action]}完成，获得 {len(additions)} 份可读材料。" if status in {"succeeded", "ok"} else f"{TOOL_NAMES[plan.action]}返回 {status}，未据此形成科学结论。"
-        return {"status": status, "message": message, "query": plan.query, "documents": [{"id": s["id"], "title": s["title"], "text_kind": s["text_kind"]} for s in additions]}, additions
+        return {"status": status, "message": message, "query": plan.query, **({"coverage": coverage} if coverage else {}),
+                "documents": [{"id": s["id"], "title": s["title"], "text_kind": s["text_kind"]} for s in additions]}, additions
 
 
 def routes(settings, db_session, actor):

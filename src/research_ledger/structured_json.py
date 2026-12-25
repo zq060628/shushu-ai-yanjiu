@@ -3,8 +3,8 @@
 import json
 
 
-def object_boundary_candidates(value, field):
-    """Propose one missing closer before a known sibling field, never alter tokens.
+def object_boundary_candidates(value, field, *, remove=False):
+    """Propose one brace edit before a known sibling field, never alter data.
 
     Only malformed JSON is eligible. A caller must validate the ENTIRE strict
     schema and accept exactly one candidate. Strings are parsed, never regex-
@@ -30,6 +30,13 @@ def object_boundary_candidates(value, field):
             while before >= 0 and value[before].isspace():
                 before -= 1
             if before >= 0 and value[before] == ",":
+                if remove:
+                    before -= 1
+                    while before >= 0 and value[before].isspace():
+                        before -= 1
+                    if before < 0 or value[before] != "}":
+                        cursor = end
+                        continue
                 positions.append(before)
                 if len(positions) > 3:
                     return []
@@ -45,7 +52,7 @@ def object_boundary_candidates(value, field):
 
     candidates = []
     for position in positions:
-        repaired = value[:position] + "}" + value[position:]
+        repaired = value[:position] + (value[position + 1:] if remove else "}" + value[position:])
         try:
             json.loads(repaired, object_pairs_hook=unique_keys)
         except (ValueError, RecursionError):

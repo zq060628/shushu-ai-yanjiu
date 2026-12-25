@@ -162,7 +162,7 @@ class Runner:
         self.check_stop()
         with self.sessions() as session:
             run = session.get(Run, run_id)
-            active_settings = for_project(self.settings, run.project_id)
+            active_settings = for_project(self.settings, run.project_id, session)
             fingerprint = digest(
                 {
                     "input": run.input_snapshot,
@@ -306,7 +306,7 @@ class Runner:
         }
 
     def compare(self, session, run, protocol):
-        active_settings = for_project(self.settings, run.project_id)
+        active_settings = for_project(self.settings, run.project_id, session)
         retrieval = session.get(NodeResult, (run.id, "retrieving")).result
         if not protocol.use_model:
             return {"comparison_ids": [], "reason": "model_disabled", "complete": False}

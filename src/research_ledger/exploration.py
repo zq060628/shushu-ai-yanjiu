@@ -17,6 +17,7 @@ from .db import AssistantTurn, Candidate, Comparison, Document, LedgerEvent, Pro
 from .execution_lock import request_execution_lock
 from .model import model_transport, post_chat_completion, structured_output_options
 from .model_config import ModelEndpointBlocked, for_project, public_status
+from .research_contract import ExperimentPlan, MetricPlan
 from .schemas import CandidateInput, GapType, StrictModel
 from .services import DomainError, require_member
 
@@ -226,10 +227,10 @@ def generate(session, settings, project_id, actor_id, data, transport=None):
     project = session.get(Project, project_id)
     if not project.config.get("allow_model_egress"):
         raise DomainError("model_egress_disabled_for_project", 403)
-    status = public_status(settings, project_id)
+    status = public_status(settings, project_id, session)
     if not status["configured"]:
         raise DomainError(status.get("blocked_reason") or "model_not_configured", 422)
-    configured = for_project(settings, project_id)
+    configured = for_project(settings, project_id, session)
     try:
         transport = model_transport(configured, transport)
     except ModelEndpointBlocked as error:
@@ -324,11 +325,38 @@ def _execute(session, configured, row, body, data, transport):
     return view(row)
 
 
-def promote(session, project_id, actor_id, request_id, data):
+def selected_experiment(node, hypothesis_index, check):
+    """The control is shared by the competing explanations. Their decision rules are not."""
+    experiment = node.experiment
+    chosen = node.hypotheses[hypothesis_index]
+    plan = ExperimentPlan.model_validate((check or {}).get("experiment_plan") or {})
+    plan.intervention = experiment.intervention
+    if not plan.baselines:
+        plan.baselines = [experiment.control]
+    if not plan.metrics:
+        plan.metrics = [MetricPlan(name=(check or {}).get("primary_metric") or "主要测量",
+                                   definition=experiment.measurement, direction="target",
+                                   decision_rule=experiment.interpretation)]
+    if not plan.steps:
+        plan.steps = [experiment.control, experiment.intervention, experiment.measurement, experiment.interpretation]
+    plan.hypothesis_failure_condition = chosen.falsification
+    plan.inference.support_rule = chosen.prediction
+    plan.inference.refute_rule = chosen.falsification
+    if not plan.inference.isolation:
+        plan.inference.isolation = experiment.confound
+    if not plan.inference.inconclusive_rule:
+        plan.inference.inconclusive_rule = "对照无法区分竞争解释或估计精度不足时，保留未定。"
+    return plan
+
+
+def promote(session, project_id, actor_id, request_id, data, *, workspace=None):
     require_member(session, project_id, actor_id, write=True)
     budget.lock_project(session, project_id)
     row = owned(session, project_id, actor_id, request_id)
     session.refresh(row)
+    check = row.context.get("identification_check")
+    if check and workspace != row.context["root_request_id"]:
+        raise DomainError("idea_confirmation_required", 409)
     node = node_at(row, data.node_index)
     if data.hypothesis_index >= len(node.hypotheses):
         raise DomainError("exploration_node_unavailable", 409)
@@ -350,7 +378,8 @@ def promote(session, project_id, actor_id, request_id, data):
         minimum_experiment="\n".join(f"{label}：{getattr(experiment, field)}" for field, label in (
             ("intervention", "干预"), ("control", "对照"), ("measurement", "测量"),
             ("interpretation", "区分性判据"), ("confound", "混杂因素"))),
-        overturning_evidence="已有工作在相同研究对象、条件与核心机制下明确研究并验证了本问题及所选解释，将削弱或推翻该候选的新颖性；须逐篇核查。问题：" + node.question,
+        experiment_plan=selected_experiment(node, data.hypothesis_index, check or row.context) if workspace else None,
+        overturning_evidence=check["overturning_evidence"] if check else "已有工作在相同研究对象、条件与核心机制下明确研究并验证了本问题及所选解释，将削弱或推翻该候选的新颖性；须逐篇核查。问题：" + node.question,
     )
     candidate = Candidate(project_id=project_id, created_by=actor_id,
                           content=content.model_dump(mode="json"))
@@ -368,11 +397,13 @@ def promote(session, project_id, actor_id, request_id, data):
                             "gap_branch_id": row.context.get("gap_branch_id"),
                             "gap_clue": row.context.get("gap_clue"),
                             "derivation": row.context.get("idea"),
+                             **({"identification_check": check} if check else {}),
                             "idea_workspace": row.context.get("idea_workspace"),
                             "node": node.model_dump(mode="json"),
                             "observations": row.response["exploration"]["observations"],
                             "sources": row.context["sources"]}}))
-    session.commit()
+    if workspace is None:
+        session.commit()
     return {"candidate_id": candidate.id, "already_saved": False}
 
 

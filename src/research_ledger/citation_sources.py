@@ -135,3 +135,52 @@ def semantic_citations(acquisition, seed, direction, limit, offset=0):
         return acquisition_error(error, details)
     except httpx.HTTPError:
         return SearchResult("network_error", details=details)
+
+
+def citation_pages(acquisition, seed, limit, max_pages, fetch, audit, *, directions=("references", "citations")):
+    """Alternate directions so one large reference list cannot consume both budgets."""
+    active = {direction: {"offset": 0, "previous": None} for direction in directions}
+    for page in range(1, max_pages + 1):
+        for direction, cursor in list(active.items()):
+
+            def acquire(page=page, direction=direction, offset=cursor["offset"]):
+                if page == 1:
+                    return acquisition.citations(seed, direction, limit)
+                return acquisition.citations(
+                    seed, direction, limit, page=page, offset=offset
+                )
+
+            status, details, index = fetch(direction, page, cursor["offset"], acquire)
+            previous = cursor["previous"]
+            success = status == "succeeded"
+            if success and previous is not None:
+                audit(previous, pagination_followed_by_attempt_index=index)
+            if not success:
+                audit(index, citation_stop_reason=status)
+                del active[direction]
+                continue
+            following = details.get(
+                "next_page" if seed.startswith("https://openalex.org/") else "next_offset"
+            )
+            reason = (
+                "invalid_continuation"
+                if details.get("pagination_error")
+                else "end_of_results"
+                if not details.get("truncated")
+                else "invalid_continuation"
+                if type(following) is not int
+                or following <= (page if seed.startswith("https://openalex.org/") else cursor["offset"])
+                else "page_limit"
+                if page == max_pages
+                else None
+            )
+            if reason:
+                audit(index, citation_stop_reason=reason)
+                del active[direction]
+            else:
+                cursor.update(
+                    offset=following if not seed.startswith("https://openalex.org/") else 0,
+                    previous=index,
+                )
+        if not active:
+            break

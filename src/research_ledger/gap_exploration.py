@@ -16,7 +16,7 @@ from pydantic import Field, model_validator
 from sqlalchemy import select
 
 from . import assistant, budget, exploration as ex, exploration_agent as base, request_fences
-from .db import AssistantTurn, Candidate, Comparison, DiscoveryJob, Document, Project, digest, now, uid
+from .db import AssistantTurn, Candidate, Comparison, DiscoveryJob, Document, LedgerEvent, Project, digest, now, uid
 from .discovery import enqueue_discovery
 from .discovery_schemas import DiscoveryInput
 from .execution_lock import request_execution_lock
@@ -395,7 +395,7 @@ def enqueue(session,settings,project_id,actor_id,data):
         if not project.config.get("allow_model_egress"): raise DomainError("model_egress_disabled_for_project",403)
         if (data.allow_public_search or data.allow_full_text) and not project.config.get("allow_external_queries"):
             raise DomainError("external_queries_disabled_for_project",403)
-        if not public_status(settings,project_id)["configured"]: raise DomainError("model_not_configured",422)
+        if not public_status(settings,project_id, session)["configured"]: raise DomainError("model_not_configured",422)
         candidate=session.get(Candidate,str(data.candidate_id)) if data.candidate_id else None
         if data.candidate_id and (not candidate or candidate.project_id!=project_id): raise DomainError("candidate_not_found",404)
         sources=[]
@@ -448,7 +448,7 @@ def queue_check(session,row,branch_id,automatic=False,receipt=None):
             recheck_candidate_id=candidate.id,sources=["local","openalex","arxiv"] if public else ["local"],
             date_from=date(1900,1,1),counter_date_from=date(1900,1,1),max_results=3,max_requests=6,max_papers=6,max_candidates=1,
             max_model_calls=min(5,calls_left-1),max_usd=allocation,max_rounds=1,max_comparisons=2,
-            read_full_text=bool(public and r.request["allow_full_text"]),max_full_texts=1,inspect_repositories=False,
+            read_full_text=bool(public and r.request["allow_full_text"]),inspect_repositories=False,
             scope_notes="核查此具体科学问题与所选解释是否已有工作覆盖；记录条件差异与正文阅读缺口。")
         intent={"job_id":uid(),"branch_id":branch_id,"version_id":b["version_ids"][-1],"candidate_id":candidate.id,
                 "candidate_hash":digest(candidate.content),"candidate_version":candidate.version,"request":request.model_dump(mode="json"),"reviewed":False}
@@ -633,7 +633,7 @@ class GapRunner(base.AgentRunner):
                  "tools_allowed":{"search_local":True,"read_document":True,"search_public":data.allow_public_search and bool(project.config.get("allow_external_queries")),"fetch_full_text":data.allow_full_text and bool(project.config.get("allow_external_queries"))},
                  "remaining_tool_rounds":data.max_rounds-row.response["rounds_used"],"executed_actions":row.response["actions"],**extra}
         def validator(raw):return inflate_observations(raw,model,sources)
-        return self.call(session,row,for_project(self.settings,row.project_id),content,data,schema=grounded_schema(model,sources),instruction=instruction,validator=validator,max_calls=MAX_CALLS-calls,stage="knowledge_gap_"+row.response["phase"],max_tokens=8000 if model is Branches else 6000)
+        return self.call(session,row,for_project(self.settings,row.project_id, session),content,data,schema=grounded_schema(model,sources),instruction=instruction,validator=validator,max_calls=MAX_CALLS-calls,stage="knowledge_gap_"+row.response["phase"],max_tokens=8000 if model is Branches else 6000)
 
     def refine(self,session,row):
         """An explicit read request executes a real local read before inference."""
@@ -655,7 +655,7 @@ class GapRunner(base.AgentRunner):
                           target_gap=condition["question"],reason="用户要求补查，先读取此条件关联的原文。")
         def start(r):
             r.response=base.event({**r.response,"rounds_used":r.response["rounds_used"]+1,"current_action":plan.model_dump(mode="json"),
-                "actions":[*r.response["actions"],{"signature":digest(plan.model_dump(mode="json")),"plan":plan.model_dump(mode="json"),
+                "actions":[*r.response["actions"],{"signature":plan.signature,"plan":plan.model_dump(mode="json"),
                     "clue_key":clue["key"],"condition_index":index,"status":"started"}]},"tool_started",
                 "定向补读所选线索的原文",reason=plan.target_gap,query=plan.query)
         base.update(session,row,start)
@@ -684,8 +684,8 @@ class GapRunner(base.AgentRunner):
             self.finish(session,row,"waiting_selection","clues_ready",message);return
         if row.response["rounds_used"]>=data.max_rounds:
             self.finish(session,row,"waiting_selection","tool_limit","补查额度已用完；仍缺材料的线索保持待补查。");return
-        signature=digest(plan.model_dump(mode="json"))
-        if any(a["signature"]==signature for a in row.response["actions"]):
+        signature=plan.signature
+        if any(base.ToolPlan.model_validate(a["plan"]).signature==signature for a in row.response["actions"]):
             self.finish(session,row,"waiting_selection","duplicate_tool","同一条件没有新的补查行动，保留未决状态。");return
         def start(r):
             r.response=base.event({**r.response,"phase":"tool","rounds_used":r.response["rounds_used"]+1,"current_action":plan.model_dump(mode="json"),
@@ -731,7 +731,9 @@ class GapRunner(base.AgentRunner):
         intent=next(c for c in row.response["checks"] if c["job_id"]==row.response["active_check"])
         job=session.get(DiscoveryJob,intent["job_id"]);branch=branch_at(row,intent["branch_id"])
         candidate=session.get(Candidate,intent["candidate_id"])
-        if candidate.version!=intent["candidate_version"] or digest(candidate.content)!=intent["candidate_hash"]:raise DomainError("gap_candidate_changed",409)
+        changed = candidate.version != intent["candidate_version"]
+        if candidate.lifecycle!="active" or digest(candidate.content)!=intent["candidate_hash"]:
+            raise DomainError("gap_candidate_changed",409)
         item=next((o for o in job.result.get("opportunities",[]) if o["candidate_id"]==candidate.id),{})
         comparisons=[];new_sources=[]
         for cid in item.get("comparison_ids",[]):
@@ -747,14 +749,34 @@ class GapRunner(base.AgentRunner):
             r.context={**r.context,"sources":list(sources.values())[-8:]}
         base.update(session,row,add)
         check={"job_id":job.id,"status":job.status,"error":job.error,"comparisons":comparisons,"suggested_novelty":item.get("suggested_novelty"),"coverage":item.get("counter_obligations"),"limitations":job.result.get("limitations",[])}
-        if not comparisons:
+        if changed:
+            changes = []
+            for event in session.scalars(select(LedgerEvent).where(
+                    LedgerEvent.candidate_id == candidate.id).order_by(LedgerEvent.created_at)):
+                if event.kind == "new_evidence_review_needed":
+                    version = event.payload["after_version"]
+                elif event.kind in {"human_comparison_recorded", "verification_background_reviewed"}:
+                    version = event.payload["after"]["version"]
+                else:
+                    continue
+                if version > intent["candidate_version"]:
+                    changes.append({"event_id": event.id, "kind": event.kind, "version": version})
+            check.update(snapshot_version=intent["candidate_version"], current_version=candidate.version,
+                         version_events=changes)
+            result=Review(assessment="uncertain",reason="候选版本已变化，保留原反查回执，等待核对当前版本。",
+                          resolved_part="已有逐篇比较可回看，未在新版确认。",
+                          remaining_unknown="需核对新增证据和独立复核的适用范围。",
+                          comparison_ids=[c["id"] for c in comparisons],observations=[])
+        elif not comparisons:
             result=Review(assessment="uncertain",reason="原校核流程尚未形成有效的逐篇比较，不能据此判断空白成立或淘汰候选。",resolved_part="尚无可据以确认已解决部分的比较。",remaining_unknown="需补足来源、阅读或调用条件后继续核对。",comparison_ids=[],observations=[])
         else:
             result=self.model(session,row,Review,REVIEW,{"selected_clue":branch["clue_snapshot"],"candidate":candidate.content,"branch":branch["idea"],"revision_count":branch["revision_count"],"check_result":check})
             if result is None:return
             allowed={c["id"] for c in comparisons}
             if not set(result.comparison_ids)<=allowed or not result.comparison_ids:raise DomainError("gap_review_comparison_required",409)
-            if result.assessment=="reject" and item.get("suggested_novelty")!="contradicted":
+            if result.assessment=="reject" and not any(
+                    c["claim_id"]=="P2" and c["direct"] and c["comparison_id"] in result.comparison_ids
+                    for c in item.get("claim_comparisons",[])):
                 result.assessment="uncertain"
                 result.reason="原校核尚未确认已有工作完全覆盖该问题，保留为证据不足；不能据此淘汰候选。"
             if result.assessment=="revise":

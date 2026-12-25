@@ -63,21 +63,24 @@ function renderIdeaAccess() {
   if (!isProjectReadOnly() && (!state.model?.configured || !project.config.allow_model_egress)) {
     setup.hidden = false;
     setup.append(el("span", !project.config.allow_model_egress
-      ? "本课题已关闭模型分析，仍可查询已有资料。" : "可以直接找论文。需要分析时，请在下方连接模型。"));
+      ? "本课题已关闭模型分析，仍可查询已有资料。" : "可以直接找论文。需要分析时，可在左下角「设置」中连接模型。"));
   }
   for (const send of document.querySelectorAll("[data-idea-submit], .idea-chat-panel [data-send]"))
     ConversationDesk.updateSend(send, send.form.querySelector(":scope > textarea"));
 }
 
 $("#help-guide").addEventListener("click", () => {
-  modal("如何开始研究", body => {
+  modal("使用指南", body => {
+    const guide=el("div",undefined,"research-help");
     for (const [title, description] of [
-      ["描述问题", "直接告诉我想研究什么、想比较什么。不确定的数据或设备可以先不填。"],
-      ["找到依据", "输入“找论文”并附上主题，或从文件栏选择资料。需要限定范围时，直接说“仅用课题资料”或“只查题录”。"],
-      ["核对方向", "在同一对话中继续要求整理证据矩阵、发现方向、反查先例或设计最小实验。点击引文可对照阅读原文。"],
-      ["继续研究", "询问“当前进度”“查看候选方向”“查看实验方案”或“查看调用费用”。按 Enter 发送，Shift + Enter 换行。"],
-    ]) body.append(el("h3", title), el("p", description));
-    body.append(el("p", "联网检索会发送检索词。模型分析会发送问题和相关材料片段，服务商按实际用量计费。可在输入栏的设置中管理权限。"));
+      ["文献检索", "输入研究问题，或用「＋」上传论文。仅需讨论时，以「只讨论」开头。"],
+      ["原文对照", "精读论文并生成证据矩阵。点击引文可核对原文、实验条件和指标。"],
+      ["研究假设", "选择研究线索生成草稿，比较各项假设的预测和反证条件。"],
+      ["先例核查", "初核仅比对所选文献。正式反查前，先采纳问题、保存核心假设并确认检索范围。"],
+      ["复核与综述", "另一位成员在「功能选择」中打开「查看候选方向」，提交复核依据。复核通过后，可生成正式综述并下载研究报告。"],
+    ]) guide.append(el("h3",title),el("p",description));
+    guide.append(el("small","文件保存在当前课题。联网检索会发送检索词，模型分析会发送问题和材料片段。服务商按用量计费。可在「设置」中管理权限。"));
+    body.append(guide);
   });
 });
 

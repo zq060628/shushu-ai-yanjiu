@@ -1,11 +1,15 @@
+import hashlib
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 from typing import Annotated, Literal
+from urllib.parse import unquote
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -35,7 +39,7 @@ from . import (
 from . import (
     credentials as member_credentials,
 )
-from .acquisition import Acquisition
+from .acquisition import MAX_BYTES, MAX_STORED_TEXT, Acquisition, parsed_document
 from .call_history import CallDetail, CallPage, call_detail, call_page
 from .catalog_pagination import CatalogDirectory, CatalogPage, CatalogSource, catalog_directory, catalog_page
 from .config import Settings
@@ -51,6 +55,7 @@ from .db import (
     Run,
     digest,
     make_engine,
+    now,
     sessions,
     uid,
 )
@@ -90,9 +95,47 @@ from .services import (
     review_comparison,
     row_dict,
 )
+from .snapshot_store import store_snapshot
 from .source_identity import document_identity_view, identifier_audit
 
 bearer = HTTPBearer(auto_error=False)
+
+
+def save_upload(session, settings, project_id, filename, raw):
+    sha = hashlib.sha256(raw).hexdigest()
+    identifier = "urn:sha256:" + sha
+    source = dict(title=filename, kind="project_document", url=identifier, external_id=identifier,
+                  license_note="用户上传，使用许可未核实")
+    audit = dict(source="user_upload", raw_sha256=sha, bytes=len(raw), retrieved_at=now())
+    if filename.lower().endswith(".pdf"):
+        if not raw.startswith(b"%PDF-"):
+            raise DomainError("not_pdf", 422)
+        try:
+            data, _ = parsed_document(source, raw, "application/pdf", identifier, audit, MAX_STORED_TEXT)
+        except ValueError as error:
+            code = str(error)
+            if code not in {"encrypted_pdf", "pdf_parse_timeout", "pdf_parser_busy", "pdf_limits_unavailable",
+                            "page_limit_exceeded", "no_extractable_text_ocr_required"}:
+                code = "pdf_parse_failed"
+            raise DomainError(code, 422) from error
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise DomainError("invalid_text_file", 422) from error
+        if "\x00" in text:
+            raise DomainError("invalid_text_file", 422)
+        if len(text) > MAX_STORED_TEXT:
+            raise DomainError("upload_text_too_long", 413)
+        if not text.strip():
+            raise DomainError("upload_text_too_short", 422)
+        data = DocumentInput(**source, text=text, text_kind="full_text", provenance={**audit, "parser": "utf8/1"})
+    if len(data.text.strip()) < 10:
+        raise DomainError("upload_text_too_short", 422)
+    store_snapshot(settings.snapshot_dir, raw)
+    doc = import_document(session, project_id, data)
+    session.commit()
+    return {"id": doc.id, "title": doc.content["title"]}
 
 
 def create_app(settings=None, session_factory=None):
@@ -163,7 +206,7 @@ def create_app(settings=None, session_factory=None):
     def assistant_turn(project_id: str, request_id: str, user=Depends(actor), session=Depends(db_session)):
         require_member(session, project_id, user.id)
         turn = assistant.owned(session, project_id, user.id, request_id)
-        if not turn:
+        if not turn or turn.status == "deleted":
             raise DomainError("assistant_turn_not_found", 404)
         return assistant.observe(session, turn)
 
@@ -1093,6 +1136,19 @@ def create_app(settings=None, session_factory=None):
         doc = session.get(Document, document_id)
         if doc is None or doc.project_id != project_id:
             raise DomainError("document_not_found", 404)
+        return pdf_response(session, project_id, doc, online)
+
+    @app.post("/api/projects/{project_id}/idea-workspaces/{workspace_id}/turns/{turn_id}/papers/{document_id}/pdf")
+    def workspace_paper_pdf(
+        project_id: str, workspace_id: UUID, turn_id: UUID, document_id: UUID, online: bool = False,
+        user=Depends(actor), session=Depends(db_session),
+    ):
+        doc = idea_workspace.paper_document(session, project_id, user.id, workspace_id, turn_id, document_id)
+        if online:
+            require_member(session, project_id, user.id, write=True)
+        return pdf_response(session, project_id, doc, online)
+
+    def pdf_response(session, project_id, doc, online):
         if online:
             if not session.get(Project, project_id).config.get("allow_external_queries"):
                 raise DomainError("external_queries_disabled_for_project", 403)
@@ -1113,7 +1169,8 @@ def create_app(settings=None, session_factory=None):
             raw = read_snapshot(settings, provenance)
         if not raw.startswith(b"%PDF-"):
             raise DomainError("pdf_unavailable", 422)
-        return Response(raw, media_type="application/pdf", headers={"Content-Disposition": 'inline; filename="original.pdf"'})
+        return Response(raw, media_type="application/pdf", headers={
+            "Content-Disposition": 'inline; filename="original.pdf"', "Cache-Control": "private, no-store"})
 
     @app.post("/api/projects/{project_id}/documents/{document_id}/reparse", response_model=dict)
     def document_reparse(
@@ -1124,6 +1181,24 @@ def create_app(settings=None, session_factory=None):
         session=Depends(db_session),
     ):
         return row_dict(reparse_source(session, settings, project_id, user.id, document_id, data))
+
+    @app.post("/api/projects/{project_id}/documents/upload", status_code=201)
+    async def document_upload(
+        project_id: str, request: Request, x_file_name: Annotated[str, Header()],
+        user=Depends(actor), session=Depends(db_session),
+    ):
+        await run_in_threadpool(require_member, session, project_id, user.id, write=True)
+        filename = Path(unquote(x_file_name)).name.strip()
+        suffix = Path(filename).suffix.lower()
+        if len(filename) > 1000 or "\x00" in filename or suffix not in {".pdf", ".txt", ".md", ".csv", ".tsv", ".json"}:
+            raise DomainError("unsupported_upload_type", 415)
+        limit = MAX_BYTES if suffix == ".pdf" else 4 * MAX_STORED_TEXT
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > limit:
+                raise DomainError("document_size_limit" if suffix == ".pdf" else "upload_text_too_long", 413)
+            raw.extend(chunk)
+        return await run_in_threadpool(save_upload, session, settings, project_id, filename, raw)
 
     @app.post("/api/projects/{project_id}/documents", response_model=dict, status_code=201)
     def document_import(

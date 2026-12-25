@@ -1,4 +1,4 @@
-"""Password accounts bound to existing member identities and short-lived browser sessions."""
+"""Password accounts and renewable browser sessions."""
 
 import secrets
 import unicodedata
@@ -20,7 +20,7 @@ from .services import DomainError
 
 SESSION_HEADER = "X-Ledger-Session"
 SESSION_COOKIE = "ledger_session"
-SESSION_SECONDS = 8 * 60 * 60
+SESSION_SECONDS = 400 * 24 * 60 * 60
 COOKIE_PATH = "/api"
 START = "start"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
@@ -30,7 +30,7 @@ PASSWORD_SLOTS = BoundedSemaphore(2)
 class LoginInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    password: SecretStr = Field(min_length=1, max_length=128)
+    password: SecretStr = Field(min_length=1)
 
     @field_validator("password", mode="before")
     @classmethod
@@ -45,7 +45,7 @@ class LoginInput(BaseModel):
 
 
 class RegisterInput(LoginInput):
-    password: SecretStr = Field(min_length=15, max_length=128)
+    password: SecretStr = Field(min_length=8)
     display_name: str | None = Field(default=None, max_length=80)
     migration_token: SecretStr | None = Field(default=None, min_length=1, max_length=512)
 
@@ -115,18 +115,20 @@ def authenticate(session, request):
     return result[1] if result else None
 
 
-def open_session(session, request, response, actor):
-    secret = secrets.token_urlsafe(32)
-    expiry = (datetime.now(timezone.utc) + timedelta(seconds=SESSION_SECONDS)).isoformat()
-    expired = MemberSession.expires_at <= now()
-    previous = session_key(request)
-    stale = or_(expired, MemberSession.key_hash == previous) if previous else expired
-    session.execute(delete(MemberSession).where(stale))
-    entry = MemberSession(
-        actor_id=actor.id, key_hash=digest(secret), credential_version=actor.credential_version,
-        expires_at=expiry,
-    )
-    session.add(entry)
+def open_session(session, request, response, actor, *, entry=None):
+    if entry is None:
+        secret = secrets.token_urlsafe(32)
+        expired = MemberSession.expires_at <= now()
+        previous = session_key(request)
+        stale = or_(expired, MemberSession.key_hash == previous) if previous else expired
+        session.execute(delete(MemberSession).where(stale))
+        entry = MemberSession(
+            actor_id=actor.id, key_hash=digest(secret), credential_version=actor.credential_version,
+        )
+        session.add(entry)
+    else:
+        secret = request.cookies[SESSION_COOKIE]
+    entry.expires_at = (datetime.now(timezone.utc) + timedelta(seconds=SESSION_SECONDS)).isoformat()
     session.flush()
     identity = BrowserIdentity(id=actor.id, name=actor.name, session_id=entry.id)
     session.commit()
@@ -151,11 +153,6 @@ def add_account(session, data, settings):
         if session.get(MemberAccount, actor.id):
             raise DomainError("account_already_bound", 409)
     else:
-        allow_registration = settings.allow_self_registration
-        if allow_registration is None:
-            allow_registration = not settings.team_deployment
-        if not allow_registration:
-            raise DomainError("registration_requires_member", 403)
         actor = Actor(
             name=(data.display_name or "").strip() or data.username,
             token_hash=digest(secrets.token_urlsafe(32)),
@@ -187,7 +184,7 @@ def account_routes(settings, db_session):
     router = APIRouter(prefix="/api/auth")
     login_attempts = credentials.FailureLimiter(limit=120)
     password_failures = credentials.FailureLimiter(limit=10)
-    registration_attempts = credentials.FailureLimiter(limit=10)
+    registration_failures = credentials.FailureLimiter(limit=10)
 
     def check_transport(request: Request):
         if request.url.scheme != "https" and (
@@ -209,12 +206,17 @@ def account_routes(settings, db_session):
 
     @router.post("/register", status_code=201, response_model=BrowserIdentity, dependencies=[Depends(require_start)])
     def register(data: RegisterInput, request: Request, response: Response, session=Depends(db_session)):
-        check_limit(registration_attempts.reject(source_ip(request)))
+        client = source_ip(request)
+        check_limit(registration_failures.retry_after(client))
         try:
             actor = add_account(session, data, settings)
             return open_session(session, request, response, actor)
+        except DomainError:
+            registration_failures.reject(client)
+            raise
         except IntegrityError:
             session.rollback()
+            registration_failures.reject(client)
             # Both identifying constraints are enforced by the database, including concurrent signups.
             if session.scalar(select(MemberAccount.actor_id).where(MemberAccount.username == data.username.lower())):
                 raise DomainError("username_unavailable", 409) from None
@@ -241,11 +243,11 @@ def account_routes(settings, db_session):
         return open_session(session, request, response, row[1])
 
     @router.get("/session", response_model=BrowserIdentity | None, dependencies=[Depends(require_start)])
-    def current_session(request: Request, session=Depends(db_session)):
+    def current_session(request: Request, response: Response, session=Depends(db_session)):
         result = find_session(session, request, require_id=False)
         if result:
             entry, actor = result
-            return BrowserIdentity(id=actor.id, name=actor.name, session_id=entry.id)
+            return open_session(session, request, response, actor, entry=entry)
         return None
 
     @router.post("/logout", dependencies=[Depends(check_transport)])

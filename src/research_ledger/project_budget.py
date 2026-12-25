@@ -49,16 +49,6 @@ def usd(value):
     return None if value is None else format(Decimal(value) / SCALE, ".10f")
 
 
-def month_of(value):
-    try:
-        stamp = datetime.fromisoformat(value)
-        if stamp.tzinfo is None:
-            return None
-        return stamp.astimezone(timezone.utc).strftime("%Y-%m")
-    except (ValueError, TypeError):
-        return None
-
-
 def usage(session, project_id, month=None):
     from .call_accounts import usage as ledger_usage
 

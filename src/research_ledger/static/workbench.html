@@ -3,21 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>鼠鼠爱研究 · 科研机会发现工作台</title>
+    <title>鼠鼠爱研究</title>
     <meta
       name="description"
       content="鼠鼠爱研究：从想法出发，检索论文与开源工作，以证据和反证筛选值得验证的研究方向。"
     />
     <link rel="icon" type="image/png" href="/static/shushu-mascot.png" />
     <link rel="stylesheet" href="/static/workbench.css" />
-    <link rel="stylesheet" href="/static/login.css" />
     <link rel="stylesheet" href="/static/brand.css" />
-    <link rel="stylesheet" href="/static/cover.css" />
+    <link rel="stylesheet" href="/static/login.css" />
     <link rel="stylesheet" href="/static/idea-workspace.css" />
     <link rel="stylesheet" href="/static/conversation.css" />
   </head>
   <body class="research-app workbench-app mouse-theme">
-    <svg class="cover-symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <svg class="sr-only" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs>
         <symbol id="cover-book" viewBox="0 0 24 24">
           <path d="M12 5.5c-3-2-6-2-9-1v15c3-1 6-1 9 1 3-2 6-2 9-1v-15c-3-1-6-1-9 1Zm0 0v15" />
@@ -26,10 +25,6 @@
           <circle cx="10.5" cy="10.5" r="7.5" />
           <path d="m16 16 6 6" />
         </symbol>
-        <symbol id="cover-flask" viewBox="0 0 24 24">
-          <path d="M9 3h6M10 3v7L4 20a1 1 0 0 0 .8 1.5h14.4A1 1 0 0 0 20 20l-6-10V3M8 14h8" />
-          <path d="M9 18h.01M14 17h.01" />
-        </symbol>
         <symbol id="cover-file" viewBox="0 0 24 24">
           <path d="M14 2H5a1 1 0 0 0-1 1v18a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8Zm0 0v6h6" />
         </symbol>
@@ -37,14 +32,14 @@
           <circle cx="15.5" cy="7.5" r="5.5" />
           <path d="m11.5 11.5-9 9V23H6v-3h3v-3l4-4M16 6h.01" />
         </symbol>
-        <symbol id="cover-users" viewBox="0 0 24 24">
-          <circle cx="10" cy="7" r="4" />
-          <path d="M2 21v-2a8 8 0 0 1 16 0v2ZM17 3a4 4 0 0 1 0 8M19 14a7 7 0 0 1 3 5v2" />
-        </symbol>
         <symbol id="cover-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" /></symbol>
         <symbol id="cover-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" /></symbol>
         <symbol id="desk-columns" viewBox="0 0 24 24">
           <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>
+        </symbol>
+        <symbol id="desk-gear" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="3.5"/>
+          <path d="m10 2-.6 2.5-2.1 1.2-2.5-.7-2 3.5 1.8 1.8v3.4l-1.8 1.8 2 3.5 2.5-.7 2.1 1.2L10 22h4l.6-2.5 2.1-1.2 2.5.7 2-3.5-1.8-1.8v-3.4l1.8-1.8-2-3.5-2.5.7-2.1-1.2L14 2Z"/>
         </symbol>
         <symbol id="desk-compose" viewBox="0 0 24 24">
           <path d="M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6M9 15l1-4 8-8a2.1 2.1 0 0 1 3 3l-8 8-4 1z"/>
@@ -61,85 +56,26 @@
       <button type="button" id="toggle-threads" class="desk-toggle" aria-controls="thread-sidebar" aria-expanded="true" aria-label="切换历史对话栏" title="历史对话">
         <svg class="cover-icon" aria-hidden="true"><use href="#desk-columns"></use></svg>
       </button>
-      <a class="brand" href="/" aria-label="鼠鼠爱研究 · 首页"
-        ><img class="brand-mark" src="/static/shushu-mascot.png" alt="" width="42" height="42" /><span
-          class="brand-wordmark"
-          ><strong>鼠鼠爱研究</strong><small>科研机会发现工作台</small></span
-        ></a
-      >
+      <a class="brand" href="/" aria-label="鼠鼠爱研究 · 首页">
+        <img class="brand-mark" src="/static/shushu-mascot.png" alt="" width="32" height="32" />
+        <span class="brand-wordmark"><strong>鼠鼠爱研究</strong></span>
+      </a>
       <div class="account">
-        <button id="help-guide" class="quiet">
-          <svg class="cover-icon" aria-hidden="true"><use href="#cover-book"></use></svg
-          ><span>使用指南</span></button
-        ><a class="cover-collaborate" href="#login"
-          ><svg class="cover-icon" aria-hidden="true"><use href="#cover-users"></use></svg
-          ><span>科研组协作</span
-          ><svg class="cover-icon" aria-hidden="true"><use href="#cover-arrow"></use></svg></a
-        ><span id="identity">尚未连接</span><button id="logout" class="quiet">切换成员</button>
+        <button id="help-guide" class="quiet" aria-label="使用指南" title="使用指南">
+          <svg class="cover-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.4 9a2.7 2.7 0 1 1 4.2 2.2c-1.3.9-1.6 1.2-1.6 2.3M12 16.6h.01"/></svg>
+          <span>使用指南</span>
+        </button>
       </div>
-      <button type="button" id="toggle-files" class="desk-toggle" aria-controls="file-sidebar" aria-expanded="true" aria-label="切换文件栏" title="课题文件">
+      <button type="button" id="toggle-files" class="desk-toggle" aria-controls="file-sidebar" aria-expanded="false" aria-label="切换文件栏" title="课题文件">
         <svg class="cover-icon" aria-hidden="true"><use href="#desk-columns"></use></svg>
       </button>
     </aside>
     <main id="main-content" tabindex="-1">
       <div id="notice" role="status" aria-live="polite"></div>
-      <section id="login" class="team-login" aria-labelledby="login-title">
-        <aside class="collaboration-intro">
-          <div class="entry-heading">
-            <div class="entry-copy">
-              <p class="entry-origin">从想法出发，以证据推进</p>
-              <h1 id="login-title">保持好奇，<br /><span>认真求证。</span></h1>
-              <p class="collaboration-lead">
-                调研论文与开源工作，核对证据与反证，<br class="cover-wide-break" />筛选值得验证的研究方向。
-              </p>
-            </div>
-            <div class="entry-mascot" aria-hidden="true">
-              <img
-                src="/static/shushu-research-desk.png"
-                width="1312"
-                height="1184"
-                fetchpriority="high"
-                alt=""
-              />
-            </div>
-          </div>
-          <section class="entry-brief" aria-labelledby="entry-outcomes-title">
-            <h2 id="entry-outcomes-title">一份可追溯的研究机会账本</h2>
-            <dl class="entry-outcomes">
-              <div>
-                <dt>
-                  <span class="outcome-icon"
-                    ><svg class="cover-icon" aria-hidden="true"><use href="#cover-book"></use></svg></span
-                  ><span>看清已有工作</span>
-                </dt>
-                <dd>研究版图、代表论文与开源实现。</dd>
-              </div>
-              <div>
-                <dt>
-                  <span class="outcome-icon"
-                    ><svg class="cover-icon" aria-hidden="true"><use href="#cover-search"></use></svg></span
-                  ><span>逐项核对候选</span>
-                </dt>
-                <dd>支持证据、已有工作反证与重合风险。</dd>
-              </div>
-              <div>
-                <dt>
-                  <span class="outcome-icon"
-                    ><svg class="cover-icon" aria-hidden="true"><use href="#cover-flask"></use></svg></span
-                  ><span>推进最小验证</span>
-                </dt>
-                <dd>结合数据与设备，整理假设和实验方案。</dd>
-              </div>
-            </dl>
-          </section>
-        </aside>
+      <section id="login" class="team-login" aria-labelledby="account-title">
         <div class="access-panel">
-          <div class="access-environment">
-            <span>科研组协作入口</span><span id="access-service" role="status">正在检查服务</span>
-          </div>
           <div id="credentials-stage">
-            <h2 id="account-title">登录研究工作空间</h2>
-            <p class="access-description">登录后继续历史对话，或开始新的研究。</p>
+            <h2 id="account-title">登录鼠鼠爱研究</h2>
             <form id="login-form" action="/api/auth/login" method="post" novalidate>
               <div class="account-field">
                 <label for="account-username">账号</label>
@@ -147,6 +83,7 @@
                   id="account-username"
                   name="username"
                   type="text"
+                  placeholder="请输入账号"
                   autocomplete="username"
                   autocapitalize="none"
                   spellcheck="false"
@@ -155,15 +92,33 @@
                 />
               </div>
               <div class="account-field">
-                <label for="account-password">密码</label>
-                <input
-                  id="account-password"
-                  name="password"
-                  type="password"
-                  autocomplete="current-password"
-                  maxlength="256"
-                  required
-                />
+                <label for="account-password">
+                  密码<span id="account-password-help" hidden>至少 8 个字符，可包含空格</span>
+                </label>
+                <div class="password-field">
+                  <input
+                    id="account-password"
+                    name="password"
+                    type="password"
+                    placeholder="请输入密码"
+                    autocomplete="current-password"
+                    required
+                  />
+                  <button
+                    id="toggle-password"
+                    type="button"
+                    class="quiet"
+                    aria-label="显示密码"
+                    aria-pressed="false"
+                    aria-controls="account-password"
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+                      <circle cx="12" cy="12" r="3" />
+                      <path class="eye-slash" d="m3 3 18 18" />
+                    </svg>
+                  </button>
+                </div>
               </div>
               <div id="account-register-fields" hidden>
                 <div class="account-field">
@@ -171,20 +126,18 @@
                   <input
                     id="account-confirm-password"
                     type="password"
+                    placeholder="请再次输入密码"
                     autocomplete="new-password"
-                    maxlength="256"
-                    aria-describedby="account-password-help"
                   />
-                  <p id="account-password-help" class="field-help">使用 15–128 个字符，可包含空格。</p>
                 </div>
                 <div class="account-field">
                   <label for="account-display-name">显示名称（选填）</label>
-                  <input id="account-display-name" type="text" autocomplete="nickname" maxlength="80" />
+                  <input id="account-display-name" type="text" placeholder="你的称呼" autocomplete="nickname" maxlength="80" />
                 </div>
                 <details id="account-migration" class="access-help">
-                  <summary>已有成员？绑定原身份</summary>
-                  <p>填写原访问令牌，以关联原成员名称和已加入的课题。此步骤只需完成一次。</p>
-                  <label for="migration-token">原访问令牌</label>
+                  <summary>关联已有课题</summary>
+                  <p>填写原访问令牌即可保留已有身份和课题。</p>
+                  <label for="migration-token">原访问令牌（选填）</label>
                   <input
                     id="migration-token"
                     type="password"
@@ -194,6 +147,10 @@
                   />
                 </details>
               </div>
+              <label class="inline-check">
+                <input id="remember-password" type="checkbox" checked />
+                记住密码
+              </label>
               <p id="login-error" class="form-error" role="alert" hidden></p>
               <button id="connect" type="submit" class="access-primary">登录</button>
             </form>
@@ -212,17 +169,7 @@
             <p id="access-error" class="form-error" role="alert" hidden></p>
             <button id="reload-projects" class="quiet" type="button" hidden>重试打开工作台</button>
           </div>
-          <div class="access-session-note">登录有效期为 8 小时。使用共享设备时，请在离开前退出登录。</div>
         </div>
-        <section class="entry-route" aria-labelledby="entry-route-title">
-          <h2 id="entry-route-title">从想法到验证</h2>
-          <ol>
-            <li><span class="route-number" aria-hidden="true">01</span><span>明确问题与条件</span></li>
-            <li><span class="route-number" aria-hidden="true">02</span><span>检索与阅读材料</span></li>
-            <li><span class="route-number" aria-hidden="true">03</span><span>反证检索与复核</span></li>
-            <li><span class="route-number" aria-hidden="true">04</span><span>形成方向与实验</span></li>
-          </ol>
-        </section>
       </section>
       <section id="workspace" hidden>
         <button id="desk-scrim" type="button" hidden aria-label="收起侧栏"></button>
@@ -232,19 +179,40 @@
           <button id="new-thread" type="button">
             <svg class="cover-icon" aria-hidden="true"><use href="#desk-compose"></use></svg>新对话
           </button>
-          <h2>历史对话</h2>
           <label class="desk-search">
             <svg class="cover-icon" aria-hidden="true"><use href="#cover-search"></use></svg>
             <input type="search" id="thread-search" aria-label="搜索历史对话" placeholder="搜索对话" autocomplete="off" />
           </label>
+          <h2>对话</h2>
           <div class="desk-scroll">
             <div id="thread-list"></div>
           </div>
-          <button id="yila-settings" type="button" aria-haspopup="dialog" title="管理当前账号所有对话的 Yila 授权">
-            <svg class="cover-icon" aria-hidden="true"><use href="#cover-key"></use></svg>Yila MCP 连接
+          <button id="desk-settings" type="button" popovertarget="settings-menu">
+            <svg class="cover-icon" aria-hidden="true"><use href="#desk-gear"></use></svg>设置
           </button>
+          <div class="desk-member">
+            <svg class="cover-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="9.5" r="3.2"/><path d="M5 18.5c1.3-2.5 3.7-3.9 7-3.9s5.7 1.4 7 3.9"/></svg>
+            <span id="identity"></span>
+            <button id="logout" type="button" aria-label="切换成员" title="切换成员">
+              <svg class="cover-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4m5-13 5 5-5 5M9 12h11"/></svg>
+            </button>
+          </div>
+          <div id="settings-menu" popover="auto" role="group" aria-label="设置">
+            <button type="button" data-setting="model" aria-haspopup="dialog">
+              <svg class="cover-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h6m4 0h8M3 17h10m4 0h4"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>模型设置
+            </button>
+            <button type="button" data-setting="sources" aria-haspopup="dialog">
+              <svg class="cover-icon" aria-hidden="true"><use href="#cover-search"></use></svg>检索服务
+            </button>
+            <button type="button" data-setting="permissions" aria-haspopup="dialog">
+              <svg class="cover-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-3 8-8 11-5-3-8-6-8-11V5zM9 12l2 2 4-5"/></svg>课题权限
+            </button>
+            <button id="yila-settings" type="button" data-setting="yila" aria-haspopup="dialog" title="管理当前账号所有对话的 Yila 授权">
+              <svg class="cover-icon" aria-hidden="true"><use href="#cover-key"></use></svg>Yila MCP 连接
+            </button>
+          </div>
         </aside>
-        <aside id="file-sidebar" class="desk-sidebar" aria-label="课题文件">
+        <aside id="file-sidebar" class="desk-sidebar" aria-label="课题文件" hidden>
           <div class="desk-divider" role="separator" tabindex="0" aria-orientation="vertical"
             aria-label="调整文件栏宽度" aria-controls="file-sidebar" title="拖动调整文件栏宽度，双击恢复默认"></div>
           <section id="desk-reader" aria-label="对照阅读" hidden>
@@ -265,12 +233,21 @@
           </header>
           <label class="desk-search">
             <svg class="cover-icon" aria-hidden="true"><use href="#cover-search"></use></svg>
-            <input type="search" id="file-search" aria-label="搜索课题文件" placeholder="搜索文件" autocomplete="off" />
+            <input type="search" id="file-search" aria-label="搜索文献、研究成果和课题文件" placeholder="搜索文献和成果" autocomplete="off" />
           </label>
           <div class="desk-scroll">
+            <section id="research-files" hidden>
+              <div id="file-progress" role="status" hidden></div>
+              <div id="research-outputs"></div>
+              <div id="research-papers"></div>
+            </section>
             <section id="thread-files" hidden><h3>本次对话</h3><div></div></section>
             <section><h3>课题文件</h3><div id="file-list"></div></section>
           </div>
+          <details id="removed-files" hidden>
+            <summary>已移除 <span></span></summary>
+            <div></div>
+          </details>
         </aside>
         <section id="idea-view" class="view" aria-label="研究对话">
           <div id="idea-tools">
@@ -281,7 +258,8 @@
         </section>
       </section>
       <footer>
-        <span class="brand-footer">鼠鼠爱研究 · 保持好奇，认真求证。</span>
+        <span id="access-service" role="status">正在检查服务</span>
+        <span>共享设备上请勿保存密码，使用后请退出登录。</span>
       </footer>
     </main>
     <dialog id="modal" aria-labelledby="modal-title">

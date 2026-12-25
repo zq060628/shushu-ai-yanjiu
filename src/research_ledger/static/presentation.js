@@ -96,7 +96,8 @@ const ResearchUX = {
         status.textContent = "请输入关键词，仅查找本版本保存文本。";
         return;
       }
-      const result = this.highlight(source, text, input.value, el);
+      // A search input strips line breaks from a pasted multi-line citation.
+      const result = this.highlight(source, text, query || input.value, el);
       truncated = result.truncated;
       marks = Array.from(source.querySelectorAll("mark.search-hit"));
       previous.disabled = next.disabled = !marks.length;
@@ -104,7 +105,10 @@ const ResearchUX = {
       else move(1);
     };
     search.addEventListener("click", run);
-    input.addEventListener("input", () => invalidate());
+    input.addEventListener("input", () => {
+      query = "";
+      invalidate();
+    });
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.isComposing) {
         event.preventDefault();

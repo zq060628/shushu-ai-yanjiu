@@ -5,7 +5,17 @@ function accessError(id, message = "") {
   $(id).hidden = !message;
 }
 
+function setPasswordVisible(visible) {
+  $("#account-password").type = visible ? "text" : "password";
+  $("#toggle-password").setAttribute("aria-pressed", String(visible));
+}
+
+$("#toggle-password").addEventListener("click", () => {
+  setPasswordVisible($("#account-password").type === "password");
+});
+
 function clearPasswords() {
+  setPasswordVisible(false);
   $("#account-password").value = "";
   $("#account-confirm-password").value = "";
   $("#migration-token").value = "";
@@ -14,14 +24,15 @@ function clearPasswords() {
 function setAccessMode(mode, busy = false) {
   accessState.mode = mode;
   const registering = mode === "register";
-  $("#account-title").textContent = registering ? "创建账号" : "登录研究工作空间";
+  $("#account-title").textContent = registering ? "创建账号" : "登录鼠鼠爱研究";
   $("#account-register-fields").hidden = !registering;
+  $("#account-password-help").hidden = !registering;
   $("#account-password").autocomplete = registering ? "new-password" : "current-password";
   $("#account-mode-prompt").textContent = registering ? "已经有账号？" : "还没有账号？";
   $("#toggle-account-mode").textContent = registering ? "返回登录" : "创建账号";
   $("#toggle-account-mode").disabled = busy;
   $("#connect").disabled = busy;
-  $("#connect").textContent = busy ? "正在验证身份…" : registering ? "注册并登录" : "登录";
+  $("#connect").textContent = busy ? "正在登录…" : registering ? "注册并登录" : "登录";
 }
 
 function resetAccess() {
@@ -106,6 +117,11 @@ async function accountLoginRequest(path, data) {
     const identity = await api(path, options);
     if (revision !== accessState.revision) return;
     if (identity) {
+      if (data && $("#remember-password").checked && window.PasswordCredential && navigator.credentials?.store) {
+        const credential = new PasswordCredential({ id: data.username, password: data.password });
+        // Declining the browser's save prompt must not block sign-in.
+        navigator.credentials.store(credential).catch(() => {});
+      }
       clearPasswords();
       await acceptAccountSession(identity);
     }
@@ -142,8 +158,8 @@ $("#login-form").addEventListener("submit", async (e) => {
     $("#account-username").focus();
     return;
   }
-  if (length < (registering ? 15 : 1) || length > 128) {
-    accessError("#login-error", registering ? "请输入 15–128 个字符的密码。" : "请填写密码。");
+  if (length < (registering ? 8 : 1)) {
+    accessError("#login-error", registering ? errors.registration_password_too_short : "请填写密码。");
     $("#account-password").focus();
     return;
   }
@@ -155,14 +171,8 @@ $("#login-form").addEventListener("submit", async (e) => {
   const data = { username, password };
   if (registering) {
     const displayName = $("#account-display-name").value.trim();
-    const binding = $("#account-migration").open;
-    const migrationToken = binding ? $("#migration-token").value.trim() : "";
-    if (binding && !migrationToken) {
-      accessError("#login-error", "请填写原访问令牌以绑定已有身份。");
-      $("#migration-token").focus();
-      return;
-    }
-    if (displayName && !binding) data.display_name = displayName;
+    const migrationToken = $("#account-migration").open ? $("#migration-token").value.trim() : "";
+    if (displayName && !migrationToken) data.display_name = displayName;
     if (migrationToken) data.migration_token = migrationToken;
   }
   await accountLoginRequest(registering ? "/api/auth/register" : "/api/auth/login", data);

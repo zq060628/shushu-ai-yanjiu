@@ -37,7 +37,7 @@ const errors = {
   username_unavailable: "这个账号已被使用，请换一个账号。",
   account_already_bound: "原成员已绑定账号，请使用已绑定的账号登录。",
   migration_credential_invalid: "原凭据无效、已过期或被停用，请核对后重试。",
-  registration_requires_member: "此工作台仅接受已有成员注册，请使用原成员凭据或联系管理员。",
+  registration_password_too_short: "密码至少需要 8 个字符。",
   account_registration_conflict: "注册状态已变化，请尝试登录或稍后重试。",
   invalid_credentials: "凭据无效、已到期或已被吊销，请联系管理员获取新凭据。",
   authentication_rate_limited: "身份验证失败次数过多，请稍后再试。",
@@ -45,6 +45,16 @@ const errors = {
   model_endpoint_unavailable: "无法校验已批准的公开模型地址。请联系部署管理员。",
   model_endpoint_requires_direct_egress: "团队模型连接需要部署管理员配置受控直连。",
   pdf_parser_busy: "PDF 解析正在处理另一份文档，请稍后重试。",
+  unsupported_upload_type: "请选择 PDF、TXT、Markdown、CSV、TSV 或 JSON 文件。",
+  invalid_text_file: "请将文本文件另存为 UTF-8 编码后上传。",
+  upload_text_too_short: "文件至少需要 10 个可读取的字符。",
+  upload_text_too_long: "文本文件超过 50 万字，请拆分后上传。",
+  document_size_limit: "单个 PDF 不能超过 64 MiB。",
+  not_pdf: "文件内容与 PDF 格式不符。",
+  encrypted_pdf: "请上传未加密的 PDF。",
+  page_limit_exceeded: "PDF 页数超出限制，请拆分后上传。",
+  no_extractable_text_ocr_required: "未提取到文字。扫描件请先识别文字再上传。",
+  pdf_parse_failed: "无法读取 PDF，请检查文件是否完整。",
   pdf_limits_unavailable: "当前无法启用 PDF 解析资源限制。请联系部署管理员。",
   pdf_parse_timeout: "PDF 解析超时，已保存的原文和版本可继续查看。",
   independent_reviewer_required: "需要另一位课题成员复核。请切换到复核员凭据后提交。",
@@ -98,6 +108,9 @@ function validationFailureMessage(fields, path) {
       if (!field || typeof field !== "object") continue;
       const label = validationFieldLabel(field.loc, path);
       if (!label) continue;
+      if (field.loc.at(-1) === "password" && ["too_short", "string_too_short"].includes(field.type)) {
+        return path === "/api/auth/register" ? errors.registration_password_too_short : "请填写密码。";
+      }
       const hint =
           typeof field.type === "string" && Object.hasOwn(types, field.type)
             ? types[field.type]

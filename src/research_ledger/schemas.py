@@ -1,13 +1,14 @@
 from datetime import date
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_serializer, model_validator
 from pydantic_core import PydanticCustomError
 
 from .research_contract import ExperimentPlan
 
-SourceName = Literal["local", "openalex", "semantic_scholar", "arxiv", "github", "github_issues", "web"]
+SourceName = Literal["local", "openalex", "semantic_scholar", "arxiv", "crossref", "dblp", "openreview",
+                     "github", "github_issues", "web"]
 
 
 class StrictModel(BaseModel):
@@ -16,11 +17,23 @@ class StrictModel(BaseModel):
 
 class GapType(StrEnum):
     method_failure = "method_failure"
+    assumption_gap = "assumption_gap"
+    mechanism_gap = "mechanism_gap"
+    generalization_gap = "generalization_gap"
+    cross_domain_transfer = "cross_domain_transfer"
     coverage_gap = "coverage_gap"
     evaluation_gap = "evaluation_gap"
     contradictory_findings = "contradictory_findings"
     untested_combination = "untested_combination"
     unacceptable_cost = "unacceptable_cost"
+
+
+GAP_LABELS = {
+    GapType.method_failure: "方法局限", GapType.assumption_gap: "假设局限",
+    GapType.contradictory_findings: "研究矛盾", GapType.mechanism_gap: "机制缺失",
+    GapType.evaluation_gap: "评测缺失", GapType.generalization_gap: "泛化缺失",
+    GapType.cross_domain_transfer: "跨领域迁移",
+}
 
 
 class Facets(StrictModel):
@@ -127,7 +140,7 @@ class RunInput(StrictModel):
 class DocumentInput(StrictModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     title: str = Field(min_length=1, max_length=1000)
-    url: HttpUrl
+    url: HttpUrl | Annotated[str, Field(pattern=r"^urn:sha256:[0-9a-f]{64}$")]
     external_id: str = Field(min_length=1, max_length=500)
     version: str = Field(default="unspecified", min_length=1, max_length=100)
     published_on: date | None = None

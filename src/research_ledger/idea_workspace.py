@@ -5,23 +5,29 @@ Paid turns use the existing worker, budget ledger and project model settings.
 """
 import json
 import re
+from contextlib import nullcontext
+from datetime import date
 from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID, uuid5
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from pydantic import Field
 from sqlalchemy import func, select
 
 from . import assistant, exploration as ex, exploration_agent as base, gap_exploration as gap
-from . import idea_retrieval as retrieval
-from . import idea_identification as identification
+from . import idea_handoff as handoff, idea_retrieval as retrieval, idea_semantic as semantic
+from . import idea_planning as planning
+from . import idea_identification as identification, idea_theorizer as theorizer
 from . import idea_verification as verification
 from . import idea_review as literature
+from . import idea_report, idea_report_export
 from . import idea_survey as survey
+from .idea_supervisor import outcome as research_outcome, unsettled
 from .idea_verification import Request as VerificationRequest
 from .idea_identification import Request as IdentificationRequest
 from .idea_retrieval import Request as RetrievalRequest
+from .acquisition import Acquisition
 from .providers import SearchProviders, SearchResult
 from .source_config import for_project as sources_for_project
 from . import idea_central as central, research_guide, yila_mcp
@@ -30,12 +36,15 @@ from .db import AssistantTurn, Candidate, Comparison, DiscoveryJob, Document, Le
 from .execution_lock import request_execution_lock
 from .model_config import for_project, public_status
 from .research_index import citation_fields
-from .schemas import StrictModel
+from .research_contract import ExperimentPlan
+from .schemas import DocumentInput, StrictModel
 from .services import DomainError, require_member
 
 FEATURE = "idea_workspace_v1"
 TURN = "idea_conversation_v1"
+MISSING_MATERIALS = "现有材料还不足以确定研究假设。请补充相关文献或调整实验条件。"
 ACTIVE = {"queued", "running"}
+MAX_AUTO_REVISIONS = 2
 
 
 class EntryContext(StrictModel):
@@ -63,6 +72,8 @@ class Chat(StrictModel):
     revision: int = Field(ge=1)
     message: str = Field(min_length=1, max_length=3000)
     mode: Literal["guide", "discuss", "investigate", "prepare", "observe", "transfer"] = "discuss"
+    auto_research: bool = False
+    step_turn: UUID | None = None
     choice: central.Choice | None = None
     document_ids: list[UUID] = Field(default_factory=list, max_length=6)
     retrieval: RetrievalRequest | None = None
@@ -103,6 +114,10 @@ class Reply(StrictModel):
     observation_analysis: ObservationAnalysis | None = None
 
 
+class PreparedReply(Reply):
+    experiment_plan: ExperimentPlan | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
 class Edit(StrictModel):
     request_id: UUID
     node_id: str
@@ -118,6 +133,9 @@ class Edit(StrictModel):
 
 
 INSTRUCTION = """你是帮助研究者自主思考的科研问题探索助手。用自然、简短的中文回复当前节点的问题。
+首句回答用户的问题。普通追问只说明新结论和影响判断的依据或限制。用户要求详述、比较或撰写时，按要求完整回答。
+不复述提问、历史进度、内部推理、规则、工具调用或任务安排。用户说“继续”时直接接续，不解释这两个字。
+只有用户的选择会改变结论或操作时才提问。选项已列在 suggestions 中时，正文不重复列举。
 用户主导研究目标，提供启发但不替用户决定。不要求每轮选择，不机械生成候选。
 解释术语时直接解释；用户提出不同原因时可以提出分支；用户改变前提时可以建议修订。
 suggestions最多三条，讨论可以为空。每条有具体question、简短reason、完整保留的constraints、kind。
@@ -138,7 +156,8 @@ document_id 只用给定材料或目录 ID。查询使用短英文关键词，�
 每次补查前判断还缺什么证据。已有依据足以回答、没有新的有效查证路径或需要用户补充信息时，
 以 next_action=null 给出结论，说明证据与未决问题。工具失败或无结果不等于没有研究。
 mode=prepare：不调用工具，将当前问题整理为candidate，2-3个不同解释、预测和区分实验。
-candidate.question必须等于current_node.question；candidate不要输出source_ids，服务器按本次citations恢复来源。
+未提供目录或原文片段时，只说明本次缺少可引用的依据，不能推断课题库为空。已有题录可提示先选择版本并完成精读。
+candidate 不输出 question 和 source_ids，服务器绑定当前问题原文和本次 citations 的来源。unknowns 写最关键的 1–4 个未决问题。
 输出candidate时必须提供至少一条实际引用，citations应选择与该候选有关的原文节选。
 准备材料不足时candidate=null并说明缺少什么，不要为保存强行编造。科学未知可以保留为假设。
 普通讨论candidate始终null。只返回满足所附schema的JSON。
@@ -155,7 +174,7 @@ entry_context是用户提供的数据；source_domain为空时可探索相关领
 def owned(session, project, actor, identifier, feature=FEATURE):
     require_member(session, project, actor)
     row = assistant.owned(session, project, actor, identifier)
-    if not row or row.context.get("feature") != feature:
+    if not row or row.status == "deleted" or row.context.get("feature") != feature:
         raise DomainError("idea_not_found", 404)
     return row
 
@@ -179,6 +198,21 @@ def turns(session, row):
 
 def turn_view(t):
     guide, reply = t.response.get("guide"), t.response.get("reply")
+    plan = t.context.get("identification")
+    analysis = {}
+    if plan and not plan.get("selection_turn"):
+        if plan.get("matrix_turn"):
+            analysis["analysis_matrix"] = plan["matrix_turn"]
+        if t.status == "invalid" and t.calls and t.calls[-1]["stage"] == "idea_diagnose":
+            issues = t.calls[-1].get("validation_issues", [])
+            analysis["activity"] = "identify"
+            analysis["diagnosis_problem"] = next(
+                (identification.DIAGNOSIS_ISSUES[i["type"]] for i in issues if i["type"] in identification.DIAGNOSIS_ISSUES),
+                "分析结果未通过核验，已保留原文对照表。" if plan.get("matrix_turn") else "分析结果未通过核验。")
+    facts = identification.missing_facts(t.response.get("identification", {}))
+    if facts and reply:
+        clue, question = facts[0]
+        reply = {**reply, "message": f'**已有证据**　{clue["known"]}\n\n**待核实**　{question}'}
     if guide and guide.get("works") and not any(
             v["relation"] == "same" for w in guide["works"] for v in w["fields"].values()):
         status, reason = research_guide.verdict(guide["works"], [])
@@ -198,19 +232,45 @@ def turn_view(t):
             and history[-1]["assistant"] == reply["message"] and history[-1]["user"] != t.request["message"]):
         guide = {**guide, "recap": True}
         reply = {**reply, "message": research_guide.review_findings(guide["works"])}
-    return {"id": t.request_id, "node_id": t.request["node_id"], "revision": t.request["revision"],
+    research = t.response.get("survey")
+    result = t.response.get("retrieval")
+    temporary = t.response.get("temporary_papers", {})
+    paper_ids = list(temporary)
+    partial = []
+    if t.context.get("retrieval") and not t.response.get("retrieval"):
+        for did, doc in temporary.items():
+            c = doc["content"]
+            partial.append({"id": did, "title": c["title"], "url": c["url"], "kind": c["text_kind"],
+                            "doi": c.get("doi"), "metadata_only": bool(c.get("provenance", {}).get("metadata_only"))})
+    if research and t.response.get("survey_papers"):
+        pool = list(retrieval.linked_records(t))
+        research = {**research, "pool": pool}
+        paper_ids.extend(p["source_id"] for p in pool if p.get("source_id"))
+    elif result and result.get("records") and temporary:
+        result = {**result, "records": list(retrieval.linked_records(t))}
+    check = t.context.get("verification")
+    checking = check_progress(t) if check and not check["formal"] and not t.response.get("verification") else None
+    return {"id": t.request_id, "node_id": t.request["node_id"], "revision": t.request["revision"], **analysis,
+            **({"activity": t.context["decision"]["next"]} if t.status in ACTIVE and t.context.get("decision") else {}),
             "message": t.request["message"], "mode": t.request["mode"], "status": t.status,
+            **({"document_ids": t.request["document_ids"]} if t.request.get("document_ids") else {}),
+            **({"automatic": t.context["automatic"]} if "automatic" in t.context else {}),
             "error": t.error, "at": t.created_at, "finished_at": t.updated_at, "reply": reply,
             "evidence": t.response.get("evidence", []), "events": t.response.get("events", []),
             "guide": guide, "first_check": t.response.get("first_check"),
             "decision": t.response.get("decision"), "waiting": t.response.get("waiting"),
-            "receipt": t.response.get("receipt"),
+            "receipt": t.response.get("receipt"), "workflow": research_outcome(t),
+            "matrix_receipt": t.response.get("matrix_receipt"), "check_confirmation": t.response.get("check_confirmation"),
             "candidates": t.response.get("candidates", []),
             "identification": t.response.get("identification"),
             "verification": t.response.get("verification"),
+            **({"check_progress": checking} if checking else {}),
             "review": t.response.get("review"),
-            "survey": t.response.get("survey"),
-            "retrieval": t.response.get("retrieval"),
+            "survey": research, "paper_ids": list(dict.fromkeys(paper_ids)),
+            **({"pending_papers": partial} if partial else {}),
+            **({"checked_papers": t.response["checked_papers"]} if t.response.get("checked_papers") and
+               not t.response.get("verification") else {}),
+            "retrieval": result,
             "version_id": t.response.get("version_id"), "cost": float(t.reserved_usd)}
 
 
@@ -218,7 +278,7 @@ def view(session, row):
     history = turns(session, row)
     items = [turn_view(t) for t in history]
     for item in items:
-        if item["status"] != "waiting_check" or not item["waiting"]:
+        if item["status"] != "waiting_check" or not (item["waiting"] or {}).get("job_id"):
             continue
         job = session.get(DiscoveryJob, item["waiting"]["job_id"])
         if job and job.project_id == row.project_id:
@@ -244,9 +304,37 @@ def view(session, row):
     literature.project(session, row, history, items)
     nodes = [{**n, "candidate_version": session.get(Candidate, n["candidate_id"]).version}
              if n.get("candidate_id") else n for n in row.response["nodes"]]
+    reading_pools, next_steps = {}, {}
+    has_pool = any(t.response.get("survey_papers") for t in history)
+    for node in nodes:
+        if node["state"] != "active":
+            continue
+        pool = pending_reading(branch_history(row, node, history)[1]) if has_pool else None
+        progress = research_turn(history, node)
+        if progress or pool:
+            note, label, action = next_research_step(progress, pool, node)
+            if pool and action and action["message"] == "开始精读":
+                reading_pools[node["id"]] = pool.request_id
+            next_steps[node["id"]] = {"turn_id": (progress or pool).request_id, "hint": note, "label": label}
+            if progress and progress.status == "answered" and not unsettled(progress):
+                info = progress.response.get("identification", {})
+                pending = identification.missing_facts(info)
+                if pending:
+                    clue, question = pending[0]
+                    next_steps[node["id"]].update(evidence_question=question, experiment_topic=clue["unknown"])
+                    # Reopen old progress replies with the relevant question, without rewriting stored turns.
+                    for item in reversed(items):
+                        if item["id"] == progress.request_id:
+                            break
+                        if (item["node_id"] == node["id"] and item["revision"] == node["revision"]
+                                and (item["decision"] or {}).get("goal") == "当前进度"
+                                and (item["reply"] or {}).get("message") == MISSING_MATERIALS):
+                            item["reply"] = {**item["reply"], "message": note}
+                elif identification.needs_design(info):
+                    next_steps[node["id"]]["design_clue"] = info["selected_clue"]
     return {"id": row.request_id, "question": row.request["question"], "created_at": row.created_at,
             "entry_kind": row.request.get("entry_kind", "literature"), "entry_context": row.request.get("entry_context", {}),
-            "nodes": nodes, "events": row.response.get("events", []),
+            "nodes": nodes, "reading_pools": reading_pools, "next_steps": next_steps, "events": row.response.get("events", []),
             "review_features": ["segmented", "baseline", "replication", "survey"],
             "receipts": row.response.get("receipts", {}), "sources": row.context["sources"],
             "turns": items, "cost": sum(float(t.reserved_usd) for t in history)}
@@ -258,13 +346,19 @@ def make_node(question, parent=None, origin="user", constraints="", reason="", *
             "versions": [], "candidate_id": None, "created_at": now(), **extra}
 
 
+def uploaded_material(doc):
+    return (doc.content.get("kind") == "project_document"
+            and doc.content.get("provenance", {}).get("source") == "user_upload"
+            and len(doc.text.strip()) >= 10)
+
+
 def create(session, project, actor, data):
     require_member(session, project, actor, write=True)
     payload = data.model_dump(mode="json")
     with request_execution_lock(session.get_bind(), project, actor, data.request_id, wait_seconds=2) as acquired:
         prior = assistant.owned(session, project, actor, data.request_id)
         if prior:
-            if prior.context.get("feature") != FEATURE or prior.request_hash != digest(payload):
+            if prior.status == "deleted" or prior.context.get("feature") != FEATURE or prior.request_hash != digest(payload):
                 raise DomainError("idea_request_conflict", 409)
             return view(session, prior)
         if not acquired:
@@ -272,7 +366,7 @@ def create(session, project, actor, data):
         sources = []
         for did in dict.fromkeys(map(str, data.document_ids)):
             doc = session.get(Document, did)
-            if not doc or doc.project_id != project or not base.scientific(doc):
+            if not doc or doc.project_id != project or not (base.scientific(doc) or uploaded_material(doc)):
                 raise DomainError("document_not_found", 404)
             sources.append(base.snapshot(doc, data.question, limit=6000))
         root = make_node(data.question, constraints=data.constraints)
@@ -301,9 +395,12 @@ def create(session, project, actor, data):
 def branch_history(root, node, history):
     """Freeze each ancestor at the point of branching, including its then-current revision."""
     path, visible = [], {}
-    current, cutoff, inherit = node, None, True
+    current, cutoff, inherit, revision = node, None, True, None
     while current:
-        saved = next((v for v in current["versions"] if cutoff and v["at"] > cutoff), None)
+        if revision is not None:
+            saved = next((v for v in current["versions"] if v["revision"] == revision), None)
+        else:
+            saved = next((v for v in current["versions"] if cutoff and v["at"] > cutoff), None)
         item = {k: v for k, v in current.items() if k != "versions"}
         if saved:
             # The version entry's reason describes the later edit, not the inherited question.
@@ -314,6 +411,7 @@ def branch_history(root, node, history):
             visible[item["id"]] = (item["revision"], cutoff)
         inherit = inherit and item["origin"] == "discussed" and item["revision"] == 1
         cutoff = current["created_at"]
+        revision = current.get("parent_revision")
         current = node_at(root, current["parent_id"]) if current["parent_id"] else None
 
     history_here = []
@@ -327,12 +425,157 @@ def branch_history(root, node, history):
     return path, history_here
 
 
+def pending_reading(visible):
+    """Use the latest pool visible at the branch point, never an older pool after a matrix."""
+    turn = next((t for t in reversed(visible) if t.response.get("survey", {}).get("pool")
+                 and not central.private(t.request["message"])), None)
+    if not turn or not turn.response.get("survey_papers"):
+        return None
+    report = turn.response["survey"]
+    if (report.get("pool_turn") == turn.request_id and "primary_count" in report and not report.get("matrix")
+            and sum(1 for p in report["pool"] if 0 < p.get("rank", 0) <= survey.CORE) >= 2):
+        return turn
+
+
+def research_turn(history, node):
+    # A failed draft can still hold a completed diagnosis. Ignore subsequent small talk.
+    return next((t for t in reversed(history) if t.status not in ACTIVE and t.request["node_id"] == node["id"]
+                 and t.request["revision"] == node["revision"] and not central.private(t.request["message"])
+                 and (t.status in {"waiting_check", "unknown"} or t.response.get("version_id")
+                      or any(t.context.get(k) for k in ("verification", "identification", "survey", "retrieval", "review")))), None)
+
+
+def check_progress(turn):
+    check = turn.context["verification"]
+    checkpoint = turn.response.get("verification_checkpoint", {})
+    progress = {"draft_version": check["draft_version"], "criteria_ready": bool(checkpoint),
+                "compared": len(checkpoint.get("compared", {})), "total": len(check["source"]["bindings"]),
+                "supplement": check["supplement"]}
+    if turn.status == "invalid" and turn.calls and turn.calls[-1]["stage"] == "idea_verify_compare":
+        issues = {issue["type"] for issue in turn.calls[-1].get("validation_issues", [])}
+        if issues & {"json_invalid", "invalid_json", "incomplete_answer"}:
+            progress["problem"] = "本篇比对结果格式有误，未计入核查进度。"
+        elif issues & {"model_unknown_source_segment", "model_quote_mismatch", "unbound_experiment_anchor"}:
+            progress["problem"] = "本篇比对结果的引文与原文不符。"
+    return progress
+
+
+def next_research_step(turn, reading, node):
+    """Keep the hint, button label and server-side action on the same branch."""
+    if turn and (turn.status == "unknown" or unsettled(turn)):
+        return "上次请求的用量还未确认。请在「调用费用」中核对明细。", None, None
+    if turn and (turn.status == "cancelled" or turn.context.get("cancel_requested")):
+        return "研究已停止。已完成的结果可在对话中查看。", None, None
+    if turn and turn.status == "waiting_check":
+        return "正在核查已保存的核心假设，完成后将在此显示对照结果。", None, None
+    result = turn.response if turn else {}
+    saved = node.get("saved_choice")
+    if saved and (not turn or result.get("version_id") == saved["version_id"] or any(
+            d["version_id"] == saved["version_id"] for d in result.get("identification", {}).get("drafts", []))):
+        hypothesis = f'H{saved["hypothesis_index"] + 1}'
+        return f"核心假设 {hypothesis} 已保存。选择「在课题库反查 {hypothesis}」可核查是否已有相同实验。", None, None
+    if not turn and node.get("draft_ref"):
+        return "已采纳草稿。请选择一条核心假设，确认后保存为候选方向。", None, None
+    if not turn and not reading:
+        return "在「功能选择」中选择「建立文献池」，或通过「＋」上传已有论文。", None, None
+    if result.get("verification"):
+        check = result["verification"]
+        if check.get("can_revise"):
+            return "已完成核查。已有相近研究，可根据实验差异修订草稿。", None, None
+        if not check["formal"]:
+            return "已完成核查。初核仅覆盖所选文献。采纳草稿后，可选择核心假设。", None, None
+        return "已完成核查。正式综述须由另一位成员独立复核核心主张后生成。", None, None
+    if result.get("verification_checkpoint") and not turn.context["verification"]["formal"]:
+        check = turn.context["verification"]
+        counts = check_progress(turn)
+        done, total = counts["compared"], counts["total"]
+        note = (f"已比对 {done}/{total} 篇文献。"
+                + (f"剩余 {total-done} 篇将按原标准核查。" if done < total else "待汇总核查结果。"))
+        return note, "继续初核", dict(
+            message="继续只读初核，不保存、不改题。",
+            verification=VerificationRequest(draft_version=check["draft_version"], date_to=check["date_to"],
+                allow_supplement=check["supplement"]))
+    if result.get("review"):
+        return "可在「研究报告」中查看综述、引文和实验方案，或下载报告。", None, None
+    if result.get("version_id"):
+        return "候选方向待确认。请选择一条核心假设。", None, None
+    info = result.get("identification")
+    if info:
+        if info["state"] == "choose":
+            if len(info["choices"]) != 1:
+                return "请选择一条研究线索生成草稿。可选线索为 " + "、".join(info["choices"]) + "。", None, None
+            clue = info["choices"][0]
+            return f"根据线索 {clue} 提出可检验的假设，并列出实验对照和评价指标。", f"生成 {clue} 草稿", dict(
+                message=f"选择线索 {clue} 生成草稿", identification=IdentificationRequest(
+                    selection_turn=turn.request_id, clue_key=clue, diagnosis_number=info["diagnosis_number"]))
+        if info["state"] == "variables" and info["variable_table"]["comparisons"]:
+            return "根据变量表中条件可比的实验记录提出假设。", "生成跨论文假设", dict(
+                message="依据这份变量表生成跨论文假设", identification=IdentificationRequest(variable_turn=turn.request_id))
+        if info["state"] == "draft":
+            drafts = [d for d in info["drafts"] if d["duplicate_of"] is None]
+            if len(drafts) != 1:
+                return "请选择一份草稿，核对已读文献中是否有相同的实验。", None, None
+            return "对照已读文献，核查是否已有相同实验。初核不保存候选，也不修改研究问题。", "只读初核草稿", dict(
+                message="只核对这份草稿和原材料，不保存、不改题。", verification=VerificationRequest(
+                    draft_version=drafts[0]["version_id"]))
+        if identification.needs_design(info):
+            return f'请补充 {info["selected_clue"]} 的对照组、干预组、共同样本和主要评价指标。', None, None
+        if info.get("design_audit", {}).get("issues"):
+            if info.get("redesigned_from") or info.get("revision"):
+                return "请查看未解决的审查意见，写下要保留的对照组、干预组和主指标，再讨论如何调整实验。", None, None
+            return "实验设计未通过核查。点击「查看审查意见」，可按意见修订一次并重新核查。", None, None
+        if info["state"] == "zero":
+            pending = identification.missing_facts(info)
+            if pending:
+                clue, question = pending[0]
+                return (f"**先核对实验数据**　{question}\n\n"
+                        f'如果原文没有直接测量，可针对「{clue["title"]}」做对照实验。'
+                        '两组使用同一批样本，只改变待测因素，再比较同一指标的差值。'), None, None
+            return MISSING_MATERIALS, None, None
+        return info["stop_reason"], None, None
+
+    if turn and turn.status != "answered" and turn.context.get("identification"):
+        step = turn.context["identification"]
+        if (step["matrix_turn"] or step["selection_turn"]) and not turn.request.get("document_ids"):
+            if not handoff.receipt_valid(turn):
+                return "上次结果与保存的版本不一致。请回到原文对照表核对材料。", None, None
+            request = IdentificationRequest.model_validate(turn.request.get("identification") or step.get("selection_request") or {
+                "matrix_turn": step["matrix_turn"], "max_branches": step["limit"],
+                "allow_supplement": step["allow_supplement"]})
+            goal = "从这份矩阵识别候选缺口" if result.get("matrix_receipt") else turn.context["decision"]["goal"]
+            checkpoint = result.get("generation_checkpoint")
+            if checkpoint or (request.selection_turn and not step.get("analysis")):
+                clue = checkpoint["info"]["selected_clue"] if checkpoint else request.clue_key
+                reason = "上次草稿未通过校验" if turn.status == "invalid" else "上次草稿未完成"
+                return (f"证据矩阵和诊断已完成。{reason}。重新生成仅使用线索 {clue} 和已读原文。",
+                        f"重新生成 {clue} 草稿", dict(message=goal, identification=request))
+            return "证据矩阵已保留。可以直接重试诊断，无需重新精读。", "重试诊断", dict(message=goal, identification=request)
+    if turn and turn.status != "answered" and not (reading and turn.context.get("survey")):
+        return "上次任务未完成。请查看停止原因，调整条件后再发送。", None, None
+    survey_result = result.get("survey") or {}
+    retrieval_result = result.get("retrieval") or {}
+    if (survey_result.get("summary") and survey_result.get("outline") and not survey_result.get("draft")
+            and not survey_result["shortfall"] and survey_result["full_text_count"] == survey.CORE):
+        return "根据已核对的原文和现有大纲撰写文献综述。", "写综述草稿", dict(message="基于本次对照和切入点写文献综述。")
+    matrix = survey_result.get("matrix") or (retrieval_result if retrieval_result.get("deliverable") == "matrix" else None)
+    if matrix and matrix.get("rows"):
+        source = survey_result.get("matrix_turn", turn.request_id)
+        return f"已对照 {len(matrix['rows'])} 篇文献。比较研究条件和结果，识别尚待验证的问题。", "识别候选缺口", dict(
+            message="从这份矩阵识别候选缺口", identification=IdentificationRequest(matrix_turn=source))
+    if retrieval_result.get("records"):
+        return "已取得题录。请勾选 1 至 6 个版本，再点「生成选定文献矩阵」。", None, None
+    if reading:
+        count = sum(1 for p in reading.response["survey"]["pool"] if 0 < p.get("rank", 0) <= survey.CORE)
+        return f"已筛选 {count} 篇核心论文。获取正文后将对照研究方法、实验条件和结果。", f"精读 {count} 篇核心论文", dict(message="开始精读")
+    return "请补充相关论文，或调整检索范围和研究条件。", None, None
+
+
 def current_sources(session, project, sources):
     if not sources:
         return []
     docs = session.scalars(select(Document).where(
         Document.project_id == project, Document.id.in_([s["id"] for s in sources])).execution_options(populate_existing=True))
-    versions = {d.id: (d.text_hash, d.parse_hash) for d in docs if base.scientific(d)}
+    versions = {d.id: (d.text_hash, d.parse_hash) for d in docs if base.scientific(d) or uploaded_material(d)}
     return [s for s in sources if versions.get(s["id"]) == (s["text_hash"], s["parse_hash"])]
 
 
@@ -394,10 +637,9 @@ def project_reply(session, project, node, request, history, response):
                      if (turn.context.get("decision") or {}).get("intent") != "read_project"), None)
     lines = []
     if previous:
-        events = previous.response.get("events", [])
-        latest = events[-1]["message"] if events else (previous.response.get("reply") or {}).get("message")
+        latest = (previous.response.get("reply") or {}).get("message")
         if latest:
-            lines.append("上一轮对话记录　" + latest[:500])
+            lines.append("最近的研究记录\n\n" + latest[:500])
     jobs = session.scalars(select(DiscoveryJob).where(DiscoveryJob.project_id == project)
                           .order_by(DiscoveryJob.created_at.desc()).limit(4))
     status = {"queued":"排队中", "running":"执行中", "awaiting_review":"待复核",
@@ -408,18 +650,24 @@ def project_reply(session, project, node, request, history, response):
                      f"  {len(job.attempts)} 条检索记录，{len(result.get('opportunities', []))} 个关联候选")
     if not lines:
         return "还没有研究记录。说说你想研究的问题，我会先明确对照和判断标准。"
-    return "\n\n".join(lines) + "\n\n可以继续问我“查看候选方向”或“查看实验方案”。"
+    return "\n\n".join(lines)
 
 
-def enqueue(session, settings, project, actor, workspace, data):
+def enqueue(session, settings, project, actor, workspace, data, *, continuation=None):
     require_member(session, project, actor, write=True)
-    with request_execution_lock(session.get_bind(), project, actor, workspace, wait_seconds=2) as acquired:
+    # A worker hands off under the same workspace lock and transaction as the parent's receipt.
+    with (nullcontext(True) if continuation else
+          request_execution_lock(session.get_bind(), project, actor, workspace, wait_seconds=2)) as acquired:
         if not acquired: raise DomainError("assistant_request_in_progress", 409)
         root = owned(session, project, actor, workspace)
         payload = data.model_dump(mode="json")
+        if not data.auto_research: payload.pop("auto_research")
+        if data.step_turn is None: payload.pop("step_turn")
         if data.choice is None: payload.pop("choice")
         if data.identification is None: payload.pop("identification")
-        elif not data.identification.replication: payload["identification"].pop("replication")
+        else:
+            if not data.identification.replication: payload["identification"].pop("replication")
+            if not data.identification.variable_turn: payload["identification"].pop("variable_turn")
         if data.retrieval is None: payload.pop("retrieval")
         if data.verification is None: payload.pop("verification")
         elif data.verification.comparison_reading == "focused": payload["verification"].pop("comparison_reading")
@@ -436,6 +684,60 @@ def enqueue(session, settings, project, actor, workspace, data):
         history = turns(session, root)
         path, visible = branch_history(root, node, history)
         here = [t for t in visible if t.request["node_id"] == node["id"]]
+        reading = pending_reading(visible)
+        advancing = data.step_turn is not None
+        progress = None
+        progress_note = ""
+        if advancing and (data.mode != "discuss" or data.auto_research or data.verification or data.choice
+                          or data.review or data.retrieval or data.identification or data.document_ids):
+            raise DomainError("idea_task_conflict", 422)
+        # A typed confirmation and the confirmation button use the saved candidate executor.
+        confirmation_turn = None
+        if (data.mode in {"guide", "discuss"} and not (data.verification or data.choice or
+                data.review or data.retrieval or data.identification or data.document_ids)):
+            offered = here[-1].response.get("check_confirmation") if here else None
+            reply = data.message.strip().rstrip("。！!")
+            follow_on = bool(re.fullmatch(r"(?:请|帮我|请帮我)?继续(?:吧|下一步|往下(?:走|做))?", reply))
+            advice = central.asks_next(data.message)
+            if advancing or follow_on or advice or reply in {"当前进度", "查看进度", "进度"}:
+                progress = research_turn(history, node)
+                if advancing and (not (progress or reading) or str(data.step_turn) != (progress or reading).request_id):
+                    raise DomainError("idea_selection_expired", 409)
+                if here and (offered or (here[-1].response.get("decision") or {}).get("next") == "ask"
+                             or (here[-1].response.get("guide") or {}).get("follow_up")):
+                    return view(session, root)
+                if advancing or follow_on or advice or progress or reading or node.get("draft_ref") or node.get("saved_choice"):
+                    progress_note, label, action = next_research_step(progress, reading, node)
+                    if advancing and (not action or data.message != label):
+                        raise DomainError("idea_selection_expired", 409)
+                    # A vague follow-up can advance completed work, but cannot authorize another failed call.
+                    if follow_on and (not progress or progress.status == "answered"):
+                        advancing = True
+                    if advancing and action:
+                        # The persisted request and idempotency hash keep the user's original text.
+                        data = data.model_copy(update=action)
+                    elif not (advice and action and action["message"] == "开始精读"):
+                        if label:
+                            if progress and progress.response.get("generation_checkpoint"):
+                                info = progress.response["generation_checkpoint"]["info"]
+                                clue = next(c for c in info["diagnosis"]["clues"] if c["key"] == info["selected_clue"])
+                                progress_note += f'\n\n{clue["key"]} 关注的问题是「{clue["title"]}」。'
+                            progress_note += f"\n\n点击「{label}」将使用课题模型，可能产生费用。"
+                        data = data.model_copy(update={"message": "当前进度"})
+            confirm = reply in {"确认反查", "确认正式反查"}
+            if confirm and not offered:
+                if here and here[-1].context.get("verification", {}).get("confirmation_turn"):
+                    return view(session, root)
+                raise DomainError("idea_confirmation_expired", 409)
+            if offered and (reply == offered["label"] or confirm):
+                confirmation_turn = here[-1].request_id
+                binding = handoff_target(session, root, here[-1])
+                if (not binding or binding != here[-1].context["check_target"]
+                        or node.get("saved_choice") != here[-1].context["node"]["saved_choice"]):
+                    raise DomainError("candidate_version_conflict", 409)
+                data = data.model_copy(update={"verification": VerificationRequest(
+                    candidate_id=binding["candidate_id"], expected_candidate_version=offered["version"],
+                    comparison_reading=offered["reading"])})
         last = next((t for t in reversed(here) if t.response.get("guide")), None)
         follow = last.response["guide"].get("follow_up") if last else None
         constraints = "。".join(n["constraints"] for n in path if n.get("constraints"))
@@ -480,18 +782,36 @@ def enqueue(session, settings, project, actor, workspace, data):
         task = None if data.verification else data.retrieval or retrieval.infer(data.message)
         for running in history:
             if running.status in ACTIVE:
-                if (task or identify or data.verification or data.review) and {**payload, "request_id": running.request_id} == running.request:
+                if (advancing or task or identify or data.verification or data.review) and {**payload, "request_id": running.request_id} == running.request:
                     return view(session, root)
                 raise DomainError("idea_turn_busy", 409)
 
         target = f'{node["id"]}@{node["revision"]}'
         limits = [name for t in visible for name in t.context.get("persistent_limits", [])]
         decision = central.route(data, follow, target, list(dict.fromkeys(limits)), task.deliverable if task else None,
-                                 bool(identify), constraints=constraints, private_branch=private_branch)
+                                 bool(identify), constraints=constraints, private_branch=private_branch,
+                                 reading_ready=reading is not None,
+                                 max_branches=identify.max_branches if identify else identification.branch_limit(data.message))
+        automatic = continuation
+        if data.auto_research and not history and not private and not limits:
+            plan = central.automatic_plan(data, target, decision, constraints)
+            if plan:
+                decision = plan
+                automatic = {"run_id": str(data.request_id), "round": 1, "step": "research"}
+        # A clarification belongs only to the immediately preceding turn of this revision.
+        pending = (here[-1].response.get("decision") or {}) if here else {}
+        if (pending.get("question_slot") == "research_topic" and pending.get("next") == "ask"
+                and data.mode in {"guide", "discuss"} and not (decision or data.choice or private or limits)
+                and not re.search(r"取消|停止|不用了|算了|换个?话题", data.message)):
+            decision = central.Decision.model_validate(pending)
+            decision.goal += "\n补充研究对象：" + data.message
+            decision.next, decision.question_slot, decision.message = "survey", None, ""
+            decision.changes = []
+            automatic = here[-1].context.get("automatic")
         identify = identify if decision and decision.next == "identify" else None
         task = task if decision and decision.next == "retrieve" else None
         if (task and task.deliverable == "records" and data.retrieval is None
-                and "yila" not in task.sources
+                and task.sources == ["local"]
                 and project_row.config.get("allow_external_queries") and not private and not decision.limits):
             task = task.model_copy(update={"sources": ["local", "openalex", "arxiv"]})
         selected_only = decision and "selected_only" in decision.limits
@@ -504,8 +824,26 @@ def enqueue(session, settings, project, actor, workspace, data):
                        if s["id"] == old["id"] and s.get("parse_hash") != old.get("parse_hash")}
             sources = gap.merge_sources([s for s in sources if s["id"] not in changed], allowed)
         sources = current_sources(session, project, sources)
-        if data.document_ids and not data.verification and not (identify and identify.matrix_turn) and not (task and task.records_turn) and selected - {s["id"] for s in sources}:
-            raise DomainError("idea_material_changed", 409)
+        if not selected_only and egress and (data.mode == "prepare" or decision and decision.intent == "explain"):
+            matrix = next((t for t in reversed(here) if t.request_id not in hidden
+                           and t.response.get("retrieval", {}).get("deliverable") == "matrix"), None)
+            if (matrix and not matrix.response.get("temporary_papers") and matrix.response.get("evidence")
+                    and matrix.response["receipt"]["status"] in {"completed", "partial"}):
+                handoff.require_current(matrix)
+                docs = retrieval.selected_documents(session, project, matrix.context["retrieval"]["bindings"], {})
+                rows = matrix.response["retrieval"]["rows"]
+                eligible = identification.scope_docs(docs, rows)
+                checked, _ = identification.material(eligible, rows, matrix.response["evidence"])
+                sources = gap.merge_sources(sources, checked)
+        if data.document_ids and not data.verification and not (identify and identify.matrix_turn) and not (task and task.records_turn):
+            bound = {s["id"] for s in sources}
+            for did in dict.fromkeys(map(str, data.document_ids)):
+                if did in bound:
+                    continue
+                doc = session.get(Document, did)
+                if not doc or doc.project_id != project or not uploaded_material(doc):
+                    raise DomainError("idea_material_changed", 409)
+                sources.append(base.snapshot(doc, data.message, limit=6000))
         prior_review = review_context(last, sources, selected_only)
         if decision:
             decision.use = [s["id"] for s in sources]
@@ -527,9 +865,22 @@ def enqueue(session, settings, project, actor, workspace, data):
             if not egress: raise DomainError("model_egress_disabled_for_project", 403)
             if not model["configured"]: raise DomainError("model_not_configured", 422)
         active_ids = {s["id"] for s in sources}
-        recent = [] if selected_only else [t for t in here if t.request_id not in hidden and not t.context.get("local_only")
-                    and not t.context.get("review")
-                    and all(e["source_id"] in active_ids for e in t.response.get("evidence", []))][-12:]
+        recent = []
+        for t in reversed(here) if not selected_only else []:
+            if (t.request_id in hidden or t.context.get("local_only") or t.context.get("automatic", {}).get("parent")
+                    or t.context.get("review")):
+                continue
+            if all(e["source_id"] in active_ids for e in t.response.get("evidence", [])):
+                message = (turn_view(t)["reply"] or {}).get("message", "")
+            elif t.response.get("matrix_source"):
+                # A temporary paper is outside the chat's evidence scope. Keep only the completed step.
+                matrix = t.response["survey"]["matrix"]
+                message = f'已完成 {len(matrix["rows"])} 篇文献的原文对照。这里只记录进度，不能据此引用论文结论。'
+            else:
+                continue
+            recent.append({"user": t.request["message"], "assistant": message, "revision": t.request["revision"]})
+            if len(recent) == 12:
+                break
         row = AssistantTurn(project_id=project, actor_id=actor, request_id=str(data.request_id),
             request_hash=digest(payload), request=payload, status="queued", calls=[], reserved_usd=0,
             context={"feature": TURN, "workspace_id": root.request_id, "node": path[-1], "path": path,
@@ -542,12 +893,30 @@ def enqueue(session, settings, project, actor, workspace, data):
                      "local_only": bool(not egress or not model["configured"] or data.choice),
                      "entry_kind": root.request.get("entry_kind", "literature"), "entry_context": root.request.get("entry_context", {}),
                      "sources": sources, "cancel_requested": False,
-                     "history": [{"user": t.request["message"], "assistant": (turn_view(t)["reply"] or {}).get("message", ""),
-                                  "revision": t.request["revision"]} for t in recent]},
+                     "history": recent[::-1]},
             response=base.event({"actions": []}, "queued", "已排队，正在核对本轮请求。"))
+        if advancing and decision and decision.intent != "read_project":
+            row.response = base.event(row.response, "continue", progress_note)
+        if automatic:
+            row.context["automatic"] = automatic
+        if continuation:
+            parent = next(t for t in history if t.request_id == continuation["parent"])
+            if row.context["model_profile"] != parent.context["model_profile"] or row.context["local_only"]:
+                raise DomainError("idea_model_changed", 409)
+            # Draft checks and revisions only use already bound documents.
+            row.context["allow_external_queries"] = False
         if decision and decision.intent == "read_project":
             response = {"decision": row.context["decision"], "events": [], "actions": []}
-            message = project_reply(session, project, node, decision.goal, here, response)
+            if decision.goal == "精读清单":
+                handoff.require_current(reading, matrix=True)
+                report = reading.response["survey"]
+                core = sorted((p for p in report["pool"] if p.get("rank")), key=lambda p: p["rank"])[:survey.CORE]
+                titles = "\n".join(f'- [{p["number"]}] {p["title"]}' + ("（早期先例）" if p.get("earlier") else "") for p in core)
+                message = (f"建议先精读这 {len(core)} 篇。目标年份内有 {report['primary_count']} 篇通过初筛，早期先例另计。"
+                           "初筛还不能确认实验结果，先核对正文才能区分已有进展和待验证的问题。\n\n"
+                           f"{titles}\n\n发送「开始精读」可沿用这份文献池获取公开正文并生成对照表。本轮只查看清单。")
+            else:
+                message = progress_note or project_reply(session, project, node, decision.goal, here, response)
             if len(message) > 4000:
                 message = message[:3940] + "…\n\n内容已节选，可以继续追问当前候选。"
             row.context.update(local_only=True, history=[], sources=[])
@@ -566,12 +935,16 @@ def enqueue(session, settings, project, actor, workspace, data):
             branch = [t for t in history if t.request["node_id"] == node["id"] and t.request["revision"] == node["revision"]]
             literature.bind(session, row, root, node, branch, decision, data.review, unsettled)
         if decision and decision.next == "survey":
-            step = {"id": uid(), "constraints": constraints, "stage": central.survey_stage(data.message) or "full"}
+            stage = "full" if decision.plan else central.survey_stage(data.message, reading_ready=reading is not None) or "full"
+            step = {"id": uid(), "constraints": constraints, "stage": stage}
             if step["stage"] in {"supplement", "read", "summary", "write", "replay", "inline"}:
                 prior = next((t for t in reversed(here) if t.request["revision"] == node["revision"]
                               and (step["stage"] != "replay" or (t.status == "answered" and t.response.get("survey", {}).get("matrix")))
                               and (step["stage"] != "inline" or (t.status == "answered" and t.response.get("survey", {}).get("draft")))
                               and t.request_id not in hidden and t.response.get("survey", {}).get("pool")), None)
+                if stage == "read" and not prior and reading:
+                    prior = reading
+                    step["inherited_from"] = prior.response["receipt"]["target"]
                 if prior:
                     step["prior"] = prior.request_id
                     if step["stage"] in {"supplement", "read", "replay"}:
@@ -584,7 +957,16 @@ def enqueue(session, settings, project, actor, workspace, data):
                         dict.fromkeys([prior.context["node"]["question"], prior.request["message"]]))
             row.context.update(survey=step, history=[], prior_review=None)
         if data.verification:
-            step = verification.bind(session, row, node, visible, data.verification, decision)
+            resume = advancing and progress and progress.response.get("verification_checkpoint")
+            step = verification.bind(session, row, node, visible, data.verification, decision,
+                                     resume_source=progress.context["verification"]["source"] if resume else None)
+            if step["formal"] and not re.search("只反查|仅反查|不改|别改|不调整|不继续|不要自动|仅核查", data.message):
+                origin = next(t for t in visible if t.request_id == step["origin"])
+                if origin.context.get("automatic"):
+                    row.context["automatic"] = {"run_id": row.request_id, "step": "formal",
+                                                "round": origin.context["automatic"]["round"]}
+            if confirmation_turn:
+                step["confirmation_turn"] = confirmation_turn
             for previous in reversed(history):
                 old = previous.context.get("verification", {})
                 if old.get("draft_version") == step["draft_version"] and (unsettled(previous) or previous.status == "unknown"):
@@ -602,12 +984,23 @@ def enqueue(session, settings, project, actor, workspace, data):
                         row.response.update(verification_checkpoint=previous.response["verification_checkpoint"])
                         row.response = base.event(row.response, "verification_resumed", "复用已核判据与已完成的逐篇比较。", prior=previous.request_id)
                     break
+            if advancing and progress.response.get("verification_checkpoint") and not row.response.get("verification_checkpoint"):
+                raise DomainError("idea_selection_expired", 409)
             row.context.update(verification=step, decision=decision.model_dump(mode="json"),
                                history=[], prior_review=None, sources=[])
             if not step["formal"]:
                 identification_docs(session, row)
         if identify:
-            plan = identification.bind(identify, session, project, data, here, sources, decision, decisions)
+            # A failed diagnosis is not conversation history. Its independently sealed survey
+            # can still be selected explicitly on this same node and revision.
+            materials = visible if continuation and identify.verification_turn else here
+            if identify.matrix_turn:
+                materials = [*here, *(t for t in history if t.request_id == str(identify.matrix_turn)
+                    and t.request["node_id"] == node["id"] and t.request["revision"] == node["revision"]
+                    and t.status in {"invalid", "failed", "limited"} and t.response.get("matrix_receipt")
+                    and not t.context.get("cancel_requested") and not central.private(t.request["message"]))]
+            plan = identification.bind(identify, session, project, data, materials, sources, decision, decisions,
+                                       automatic=bool(continuation))
             for previous in reversed(history):
                 if previous.request_id == plan["matrix_turn"] and unsettled(previous):
                     raise DomainError("idea_unsettled_call", 409)
@@ -615,6 +1008,9 @@ def enqueue(session, settings, project, actor, workspace, data):
                     continue
                 if unsettled(previous):
                     raise DomainError("idea_unsettled_call", 409)
+                if previous.status == "invalid" and previous.calls and previous.calls[-1]["stage"] == "idea_diagnose":
+                    plan["diagnosis_retry"] = previous.calls[-1].get("validation_issues", [])
+                    break
                 if (previous.status in {"invalid", "failed", "interrupted", "limited"}
                         and previous.response.get("generation_checkpoint")
                         and previous.context.get("model_profile") == row.context["model_profile"]
@@ -624,21 +1020,21 @@ def enqueue(session, settings, project, actor, workspace, data):
                     plan["prior_cost"] = previous_step.get("prior_cost", 0) + float(previous.reserved_usd)
                     plan["prior_calls"] = previous_step.get("prior_calls", 0) + len(previous.calls)
                     break
-                if previous.status == "answered" and previous.response.get("identification", {}).get("state") != "blocked":
+                if (previous.status == "answered" and previous.response.get("identification", {}).get("state") != "blocked"
+                        and (plan.get("replication") or "bottlenecks" in previous.response.get("identification", {}))):
                     return view(session, root)
+            if advancing and progress.response.get("generation_checkpoint") and plan.get("resume_generation") != progress.request_id:
+                raise DomainError("idea_selection_expired", 409)
             if plan["selection_turn"]:
+                if data.step_turn:
+                    plan["selection_request"] = identify.model_dump(mode="json")
                 prior_steps = [t for t in history if t.request_id == plan["selection_turn"]
                                or t.context.get("identification", {}).get("selection_turn") == plan["selection_turn"]]
                 if any(unsettled(t) for t in prior_steps):
                     raise DomainError("idea_unsettled_call", 409)
                 plan["prior_cost"] = sum(float(t.reserved_usd) for t in prior_steps)
                 plan["prior_calls"] = sum(len(t.calls) for t in prior_steps)
-            plan["prior"] = [
-                {"question": draft["idea"]["node"]["question"], "version_id": draft["version_id"],
-                 "key": draft["key"], "turn_id": t.request_id}
-                for t in here if t.context.get("identification", {}).get("source", {}).get("bindings") == plan["source"]["bindings"]
-                and t.context.get("decisions") == decisions
-                for draft in t.response.get("identification", {}).get("drafts", []) if draft["duplicate_of"] is None][-6:]
+            plan["prior"] = prior_drafts(materials, plan, decisions)
             row.context.update(identification={**plan,"id":uid()}, decision=decision.model_dump(mode="json"),
                                history=[], prior_review=None, sources=[])
         if task:
@@ -649,8 +1045,23 @@ def enqueue(session, settings, project, actor, workspace, data):
             row.context["prior_review"] = None
         if not data.verification and decision and (decision.intent == "recheck_candidate" or decision.remaining):
             row.context["check_target"] = handoff_target(session, root, row)
-        session.add(row); session.commit()
+        for role in ("survey", "retrieval", "identification", "verification", "review"):
+            if row.context.get(role):
+                handoff.prepare(row, role)
+        session.add(row)
+        if continuation:
+            return row
+        session.commit()
         return view(session, root)
+
+
+def prior_drafts(here, plan, decisions):
+    return [
+        {"question": draft["idea"]["node"]["question"], "version_id": draft["version_id"],
+         "key": draft["key"], "turn_id": t.request_id}
+        for t in here if t.context.get("identification", {}).get("source", {}).get("bindings") == plan["source"]["bindings"]
+        and t.context.get("decisions") == decisions
+        for draft in t.response.get("identification", {}).get("drafts", []) if draft["duplicate_of"] is None][-6:]
 
 
 def identification_docs(session, row):
@@ -665,7 +1076,10 @@ def identification_docs(session, row):
     revision = row.context.get("identification", {}).get("revision")
     if revision and revision["counterexamples"]:
         retrieval.selected_documents(session, row.project_id, revision["counterexamples"], {})
-    return retrieval.selected_documents(session, row.project_id, step["bindings"], remote)
+    docs = retrieval.selected_documents(session, row.project_id, step["bindings"], remote)
+    if source_id:
+        handoff.require_current(source, matrix=True)
+    return docs
 
 
 def preview_version(session, row, node, summary, sources, observations, **metadata):
@@ -715,6 +1129,7 @@ def edit(session, project, actor, workspace, data):
             if turn.context["workspace_id"] != root.request_id or not (original or adopted):
                 raise DomainError("idea_node_changed", 409)
             if turn.response.get("identification"):
+                handoff.require_current(turn)
                 draft = next((d for d in turn.response["identification"]["drafts"]
                               if d["version_id"] == ref["version_id"] and d["duplicate_of"] is None), None)
                 if not draft or (action == "adopt" and draft["suggestion_index"] != data.suggestion_index):
@@ -739,7 +1154,8 @@ def edit(session, project, actor, workspace, data):
             if len(question) < 5: raise DomainError("idea_question_too_short", 422)
             if action == "add":
                 if len(response["nodes"]) >= 60: raise DomainError("idea_node_limit", 422)
-                target = make_node(question, node["id"], origin, constraints, reason)
+                target = make_node(question, node["id"], origin, constraints, reason,
+                                   parent_revision=node["revision"])
                 if draft: target["draft_ref"] = ref
                 response["nodes"].append(target)
             else:
@@ -798,6 +1214,12 @@ def handoff_target(session, root, row):
     candidate = session.get(Candidate, node["candidate_id"], populate_existing=True)
     if not candidate or candidate.project_id != root.project_id or candidate.lifecycle != "active":
         return None
+    message = row.request["message"]
+    versions = re.findall(r"C\d+\s*(?:@\s*v?|v|版本)\s*(\d+)", message, re.I)
+    hypotheses = re.findall(r"H(\d+)", message, re.I)
+    if (versions and set(versions) != {str(candidate.version)} or hypotheses
+            and set(hypotheses) != {str(node.get("saved_choice", {}).get("hypothesis_index", -1) + 1)}):
+        return None
     return {"target": f"C{number}@{candidate.version}", "candidate_id": candidate.id,
             "candidate_hash": digest(candidate.content)}
 def finish_identification(session, row, decision, info, proof, output, selected):
@@ -807,6 +1229,11 @@ def finish_identification(session, row, decision, info, proof, output, selected)
     by_id = {s["id"]:s for s in sources}
     suggestions, evidence, resolved, artifacts = [], [], [], []
     observations = []
+    anchors = {a["passage_id"]: a["resolved"] for b in info.get("bottlenecks", {}).values()
+               for a in b["closest_adjacent"]}
+    if info.get("variable_table"):
+        anchors.update(theorizer.passage_notes(info["variable_table"]))
+        artifacts.append("variables@" + step["id"])
     if info["diagnosis"]:
         observations.extend(info["diagnosis"]["observations"])
         artifacts.append(f'diagnosis@{info["diagnosis_number"]}')
@@ -817,11 +1244,12 @@ def finish_identification(session, row, decision, info, proof, output, selected)
                     and o["quote"] == passage["quote"]), None)
         update = next((h["update"] for h in info["handoffs"] if h.get("update")
                        and passage["passage_id"] in h["update"]["passage_ids"]), None)
-        if obs or update:
+        if obs or update or passage["passage_id"] in anchors:
             source = by_id[passage["source_id"]]
             evidence.append({**passage, "title": source["title"], "version": source["version"],
                              "text_hash": source["text_hash"], "parse_hash": source["parse_hash"],
-                             "explanation": obs["observation"] if obs else update["reason"]})
+                             "explanation": obs["observation"] if obs else update["reason"] if update
+                                            else anchors[passage["passage_id"]]})
     if output:
         branches = output.result
         info["comparisons"] = [p.model_dump() for p in branches.comparisons]
@@ -838,10 +1266,12 @@ def finish_identification(session, row, decision, info, proof, output, selected)
                 identification_check={**check.model_dump(), "matrix_turn": step["matrix_turn"],
                     **({"revised_from": step["revision"]["draft_version"]} if step.get("revision") else {}),
                     "receipt": step["id"], "handoffs": info["handoffs"]},
-                gap_clue=selected.model_dump(), idea=idea.model_dump(mode="json"))
+                gap_clue=selected.model_dump(), idea=idea.model_dump(mode="json"),
+                bottleneck=info.get("bottlenecks", {}).get(selected.key))
             duplicate = next((p.left for p in branches.comparisons if p.right == i and p.relation == "same"),None)
             draft = {"version_id":version_id, "key":key, "idea":idea.model_dump(mode="json"),"check":check.model_dump(),
                      "replication": bool(step.get("replication")),
+                     **({"pattern_labels": check.innovation.labels()} if check.innovation else {}),
                      "duplicate_of":duplicate,"suggestion_index":None}
             info["drafts"].append(draft)
             artifacts.append(version_id)
@@ -851,8 +1281,10 @@ def finish_identification(session, row, decision, info, proof, output, selected)
                 draft["suggestion_index"] = len(suggestions)
                 suggestions.append({"question":idea.node.question, "kind":"branch", "reason":idea.new_knowledge,
                                     "constraints":row.context["node"]["constraints"]})
+            claim = info.get("bottlenecks", {}).get(selected.key, {}).get("theory")
             resolved.append(central.Resolution(item="待检验草稿",answer=idea.node.question,
-                evidence=[e["passage_id"] for e in evidence if e["source_id"] in idea.node.source_ids]))
+                evidence=claim["evidence_passages"] if claim else
+                         [e["passage_id"] for e in evidence if e["source_id"] in idea.node.source_ids]))
     if info["state"] == "draft" and not resolved:
         info["state"] = "reused"
         info["stop_reason"] = "已有相同对照和预测，沿用原草稿。"
@@ -861,7 +1293,7 @@ def finish_identification(session, row, decision, info, proof, output, selected)
     elif info["state"] == "draft":
         kind = "复现实验草稿，尚未确认新意" if step.get("replication") else "待检验草稿"
         message = f'形成 {len(resolved)} 份{kind}。{selected.value}\n{selected.known}\n{info["stop_reason"]}'
-    elif info["state"] == "choose":
+    elif info["state"] in {"choose", "variables"}:
         message = info["stop_reason"]
     else:
         message = "暂未形成候选。" + info["stop_reason"]
@@ -871,7 +1303,8 @@ def finish_identification(session, row, decision, info, proof, output, selected)
     decision.next = "answer"
     decision.message = message
     decision.citations = [Citation(passage_id=e["passage_id"], explanation=e["explanation"]) for e in evidence[:8]]
-    status = "blocked" if info["state"]=="blocked" else "partial" if info["missing"] else "completed"
+    waiting = info["state"] == "choose" and not (step.get("analysis") == "bottleneck" or info.get("pattern_review"))
+    status = "blocked" if info["state"]=="blocked" else "partial" if info["missing"] or waiting else "completed"
     receipt = central.Receipt(parent=row.request_id, receipt=step["id"], target=decision.target, status=status,
         artifacts=[*artifacts, *[a["receipt"] for a in info["handoffs"]], *[e["passage_id"] for e in evidence]],
         resolved=resolved, missing=info["missing"], stop_reason=info["stop_reason"])
@@ -882,9 +1315,9 @@ def finish_identification(session, row, decision, info, proof, output, selected)
         "reply":{"message":message,"suggestions":suggestions,"candidate":None,
                  "citations":[c.model_dump() for c in decision.citations]}},
         "identified",info["stop_reason"],receipt=step["id"])
+    handoff.record(row, "identification")
     row.status = "answered"
     row.updated_at = now()
-    session.commit()
 
 
 
@@ -910,7 +1343,29 @@ def verification_receipt(row, status, result=None, reason=""):
         stop_reason=reason or result["stop_reason"]).model_dump(mode="json")
 
 
-def deliver_verification(row, result, evidence):
+def stopped_receipt(row, reason, job=None):
+    role = next((name for name in ("verification", "review", "identification", "retrieval", "survey")
+                 if row.context.get(name)), None)
+    if not role:
+        return
+    status = "cancelled" if row.status == "cancelled" else "blocked"
+    if role == "verification":
+        receipt = verification_receipt(row, status, reason=reason)
+    elif role == "review":
+        receipt = literature.receipt(row, status, reason)
+    elif role == "retrieval":
+        receipt = retrieval.receipt(row, status, {}, [], [reason]).model_dump(mode="json")
+    else:
+        receipt = central.Receipt(parent=row.request_id, receipt=row.context[role]["id"],
+            target=row.context["decision"]["target"], status=status, artifacts=[], resolved=[],
+            missing=[row.response.get("stop_reason") or row.error or reason], stop_reason=reason).model_dump(mode="json")
+    row.response = {**row.response, "receipt": receipt}
+    if ((not row.response.get("job_id") or job is not None) and role in row.context.get("assignments", {})
+            and handoff.inputs_current(row, role)):
+        handoff.record(row, role, job)
+
+
+def deliver_verification(row, result, evidence, job=None):
     decision = central.Decision.model_validate(row.context["decision"])
     decision.next = "answer"
     decision.citations = [Citation(passage_id=p["passage_id"], explanation=p["explanation"]) for p in evidence[:8]]
@@ -927,6 +1382,7 @@ def deliver_verification(row, result, evidence):
     status = "completed" if result["planned_complete"] and not blocks else "partial"
     row.response = base.event({**row.response, "receipt": verification_receipt(row, status, result)},
                               "verified", result["stop_reason"])
+    handoff.record(row, "verification", job)
     row.status = "answered"
     row.updated_at = now()
 
@@ -942,7 +1398,7 @@ def receive_check(session, project, actor, workspace, result: central.Receipt):
         row = owned(session, project, actor, result.parent, TURN)
         session.refresh(row)
         waiting = row.response.get("waiting")
-        if row.context.get("verification"):
+        if row.context.get("verification") or result.delivery:
             raise DomainError("idea_receipt_mismatch", 409)
         if row.context["workspace_id"] != root.request_id:
             raise DomainError("idea_not_found", 404)
@@ -985,11 +1441,6 @@ def receive_check(session, project, actor, workspace, result: central.Receipt):
         return valid
 
 
-def unsettled(row):
-    return any(c.get("status") in {"reserved", "unknown_outcome"} or c.get("usage_state") == "unknown"
-               for c in row.calls)
-
-
 class ConversationRunner(base.AgentRunner):
     # Waiting is only enabled when the scheduler also has a consumer for these tasks.
     check_worker_available = False
@@ -1000,6 +1451,54 @@ class ConversationRunner(base.AgentRunner):
             return None
         # Stages and tool signatures bound the workflow. Keep the ledger without a per-turn quota.
         return super().call(session, row, configured, content, max_calls=None, **options)
+
+    def plan_research(self, session, root, row):
+        decision = central.Decision.model_validate(row.context["decision"])
+        today = date.today()
+        constraints = row.context["survey"]["constraints"]
+        question = row.context["node"]["question"]
+        scope = "。".join([decision.goal, constraints, question])
+        self.permissions(session, row)
+        configured = for_project(self.settings, row.project_id, session, profile_id=row.context["model_profile"])
+        content = {"request": decision.goal, "question": question, "constraints": constraints,
+                   "decisions": row.context["decisions"], "today": today.isoformat(), "tools_allowed": []}
+        instruction = planning.INSTRUCTIONS
+        if row.context.get("automatic"):
+            instruction += ("\n当前是自动研究。只给研究方向即可开始，默认交付调研综述草稿和待初核的研究假设。"
+                            "goals 用原话中的方向作为 identify 的 quote。仅在研究对象完全不明时提问。")
+        result = self.call(session, row, configured, content, stage="idea_research_plan",
+                           schema=planning.UNDERSTANDING.json_schema(), instruction=instruction,
+                           validator=lambda raw: planning.interpret(raw, central.positive_requests(decision.goal),
+                                                                    scope, today, decision.plan.steps),
+                           max_tokens=1600)
+        if result is None or self.stopped(session, row):
+            return False
+        if unsettled(row):
+            self.finish(session, row, "unknown", "unsettled_call", "规划费用未确认，未启动检索。")
+            return False
+        session.refresh(root)
+        node = node_at(root, row.request["node_id"])
+        if node["revision"] != row.request["revision"] or node["state"] != "active":
+            self.finish(session, row, "interrupted", "idea_snapshot_changed", "问题版本已变化，未执行旧计划。")
+            return False
+        self.permissions(session, row)
+        if isinstance(result, planning.ClarifyWithUser):
+            decision.next, decision.question_slot, decision.message = "ask", "research_topic", result.question
+            row.response = base.event({**row.response, "decision": decision.model_dump(mode="json"),
+                "reply": Reply(message=result.question).model_dump()}, "clarify", "研究对象待补充，未检索。")
+            row.status, row.updated_at = "answered", now()
+            session.commit()
+            return False
+        outputs = set(decision.plan.steps) | {g.result for g in result.goals}
+        central.plan_research(decision, outputs, decision.plan.max_branches, result)
+        stage = "pool" if decision.plan.steps == ["pool"] else "full"
+        row.context = {**row.context, "decision": decision.model_dump(mode="json"),
+                       "survey": {**row.context["survey"], "stage": stage}}
+        handoff.prepare(row, "survey")
+        row.response = base.event({**row.response, "decision": row.context["decision"]},
+                                  "research_plan", "已明确研究对象、范围和交付顺序。" + decision.stop_when)
+        session.commit()
+        return True
 
     def answer(self, session, row, data):
         decision = central.Decision.model_validate(row.context["decision"])
@@ -1012,6 +1511,7 @@ class ConversationRunner(base.AgentRunner):
         root = owned(session, row.project_id, row.actor_id, row.context["workspace_id"])
         if row.context.get("survey_turn"):
             prior = owned(session, row.project_id, row.actor_id, row.context["survey_turn"], TURN)
+            handoff.require_current(prior, matrix=True)
             report = prior.response["survey"]
             angle = report["outline"]["angle"]
             catalog = {e["passage_id"]: e for e in prior.response["evidence"]}
@@ -1023,7 +1523,7 @@ class ConversationRunner(base.AgentRunner):
         elif progress:
             waiting = next((t for t in reversed(turns(session, root)) if t.status == "waiting_check"
                             and t.request["node_id"] == data.node_id and t.request["revision"] == data.revision), None)
-            decision.message = ("正在等待 " + waiting.response["waiting"]["target"] + " 的核查回执。"
+            decision.message = (waiting.response["waiting"]["target"] + " 正在核查。"
                                 if waiting else "当前问题没有等待中的核查。")
         elif decision.intent != "recheck_candidate" and not row.context.get("reading_turn"):
             if (row.context["local_only"] or decision.intent == "write_review"
@@ -1063,12 +1563,32 @@ class ConversationRunner(base.AgentRunner):
                     or current_sources(session, row.project_id, sources) != sources):
                 self.finish(session, row, "interrupted", "idea_snapshot_changed", "问题或证据已变化，本轮结果未推进。")
                 return
-            pending = None
-            if checking:
+            pending = confirmation = None
+            if checking and not progress:
                 binding = handoff_target(session, root, row)
                 why = ""
                 if not binding or binding != row.context.get("check_target"):
                     why = "无法绑定目标版本，本次未发起核查。请在当前草稿选择只读初核，或在保存的候选卡确认反查版本和范围。"
+                elif node.get("saved_choice"):
+                    saved = node["saved_choice"]
+                    if (data.document_ids or "selected_only" in decision.limits or "no_search" in decision.limits
+                            or re.search(r"D\d+|只读|初核|不保存|先别保存|不要反查|不反查|不核查|别反查", data.message, re.I)):
+                        why = "指定范围不允许扩大到整个课题库，本次未发起核查。请从原草稿或待比较材料中选择。"
+                    elif unsettled(row) or row.context["local_only"]:
+                        why = "当前无法继续模型调用，本次未发起核查。"
+                    elif any(t.status == "waiting_check" and t.context.get("verification", {}).get("candidate_id")
+                             == binding["candidate_id"] for t in turns(session, root)):
+                        why = "这个候选已有反查任务在途，未重复派发。"
+                    else:
+                        target = binding["target"]
+                        hypothesis = saved["hypothesis_index"] + 1
+                        confirmation = {"label": f"确认在课题库反查 {target} 的 H{hypothesis}",
+                                        "version": int(target.split("@")[1]),
+                                        "reading": "segmented" if "逐段" in data.message else "focused"}
+                        decision.next, decision.target = "confirm", target
+                        why = (f"已定位 {target} 的 H{hypothesis}。确认后将调用模型，仅在课题库"
+                               + ("逐段" if confirmation["reading"] == "segmented" else "")
+                               + "反查，不联网、不下载。可点击确认或回复「确认反查」。")
                 elif not self.check_worker_available:
                     why = "请在候选卡确认要反查的版本和范围，本次未发起核查。"
                 elif re.search(r"\bD\d+|(?<=[的看查])D\d+", data.message, re.I) and not data.document_ids:
@@ -1098,6 +1618,7 @@ class ConversationRunner(base.AgentRunner):
                 titles = {p["source_id"]: p["title"] for p in catalog.values()}
             if row.context.get("reading_turn") and not progress:
                 prior = owned(session, row.project_id, row.actor_id, row.context["reading_turn"], TURN)
+                handoff.require_current(prior)
                 step = prior.context["retrieval"]
                 records_id = step["request"]["records_turn"]
                 remote = owned(session, row.project_id, row.actor_id, records_id, TURN).response["temporary_papers"] if records_id else {}
@@ -1106,9 +1627,9 @@ class ConversationRunner(base.AgentRunner):
                 catalog = retrieval.recap(prior, decision)
             evidence = [{**catalog[c.passage_id], "explanation": c.explanation,
                          "title": titles[catalog[c.passage_id]["source_id"]]} for c in decision.citations]
-            reply = Reply(message=decision.message or "已提交指定材料核查，等待回执。", citations=decision.citations)
+            reply = Reply(message=decision.message or "正在核对所选材料。", citations=decision.citations)
             row.response = base.event({**row.response, "reply": reply.model_dump(), "evidence": evidence,
-                                       "decision": decision.model_dump(), "waiting": pending},
+                                       "decision": decision.model_dump(), "waiting": pending, "check_confirmation": confirmation},
                                       "waiting" if pending else "answered",
                                       "等待核查回执。" if pending else "已按本轮范围答复。")
             row.status = "waiting_check" if pending else "answered"
@@ -1118,16 +1639,36 @@ class ConversationRunner(base.AgentRunner):
     def read_selected(self, session, row, task, docs, goal, stop_when, *, exclude=()):
         self.permissions(session, row)
         question = row.context["node"]["question"]
-        survey_step = row.context.get("survey")
-        windows, papers = retrieval.prepare_reading(docs, question + " " + goal, exclude=exclude,
-            cited=survey.table_windows(docs, goal) if survey_step else None)
+        survey_step = row.context.get("survey") and not row.context.get("identification")
+        if survey_step and row.context["survey"]["stage"] == "replay":
+            question = row.context["survey"]["topic"]
+        query = question + " " + goal
+        if task.deliverable == "evidence":
+            focus = re.sub(r"^(?:获取公开全文并)?(?:定向精读|单项补证|单项证据)[：:\s]*", "", goal).strip()
+            query = focus or question
+        windows, papers = retrieval.prepare_reading(docs, query, exclude=exclude, targeted=task.deliverable == "evidence",
+            cited=survey.table_windows(docs, query, explicit_only=not survey_step), models=semantic.models(self.settings, row))
         if not any(p["evidence_catalog"] for p in papers):
+            if all(d.content.get("provenance", {}).get("metadata_only") for d in docs.values()):
+                return {}, [], [], ["所选版本只有题录，缺少摘要或正文，未调用模型提取证据。"]
             return {}, [], [], ["已核对的授权片段之外没有新材料。"]
         configured = for_project(self.settings, row.project_id, session, profile_id=row.context["model_profile"])
+        # Keep ranking diagnostics in the local receipt, outside the evidence extraction prompt.
+        model_papers = [{**p, "reading_scope": {k: v for k, v in p["reading_scope"].items() if k != "semantic"}}
+                        for p in papers]
         content = {"task": task.deliverable, "question": question, "goal": goal,
-                   "stop_when": stop_when, "tools_allowed": [], "papers": papers}
+                   "stop_when": stop_when, "tools_allowed": [], "papers": model_papers}
+        if survey_step and row.context["decision"].get("plan"):
+            content.update(central.ResearchPlan.model_validate(row.context["decision"]["plan"]).brief.research_input())
         schema = retrieval.reading_schema(papers)
         if survey_step:
+            finding = schema["$defs"]["ReadingNote"]["properties"]["finding"]["properties"]["value"]
+            finding.update(pattern=r"^[^0-9０-９%％‰]*$",
+                           description="原文支持的定性比较或未知。条件编号放在 data，实测读数只放在 tables。")
+            summary = schema["$defs"]["ReadingSummary"]
+            summary["required"].append("work_notes")
+            for field in (summary["properties"]["work_notes"], schema["properties"]["screening"]):
+                field.update(minItems=len(papers), maxItems=len(papers))
             schema["properties"]["tables"] = {"type": "array", "maxItems": survey.CORE,
                                                "items": survey.TableValue.model_json_schema()}
             schema["required"].append("tables")
@@ -1136,14 +1677,151 @@ class ConversationRunner(base.AgentRunner):
             if not survey_step:
                 return retrieval.validate_reading(raw, task, docs, windows, papers)
             payload = json.loads(raw)
+            if not payload["synthesis"].get("work_notes") and any(
+                s["relevance"] in {"direct", "method"} for s in payload["screening"]
+            ):
+                raise ValueError("missing_survey_notes")
             cells = [survey.TableValue.model_validate(v) for v in payload.pop("tables", [])]
             result = retrieval.validate_reading(json.dumps(payload), task, docs, windows, papers)
             result[0]["tables"] = cells
             return result
 
-        return self.call(session, row, configured, content, instruction=retrieval.READ_PROMPT + (survey.READ if survey_step else ""),
+        instruction = retrieval.READ_SCOPE + "\n" + survey.READ if survey_step else retrieval.READ_PROMPT
+        return self.call(session, row, configured, content, instruction=instruction,
             schema=schema, max_tokens=10000 if survey_step else 6000,
             stage="idea_" + task.deliverable, validator=validate)
+
+    def identify_from_survey(self, session, root, row, decision):
+        data = Chat.model_validate(row.request)
+        node = node_at(root, data.node_id)
+        request = IdentificationRequest(matrix_turn=row.request_id,
+            max_branches=decision.plan.max_branches if decision.plan else identification.branch_limit(decision.goal))
+        decisions = row.context["decisions"]
+        plan = identification.bind(request, session, row.project_id, data, [row], [], decision, decisions)
+        _, visible = branch_history(root, node, turns(session, root))
+        plan["prior"] = prior_drafts([t for t in visible if t.request["node_id"] == node["id"]], plan, decisions)
+        row.response = {**row.response, "matrix_receipt": row.response["receipt"]}
+        row.response.pop("receipt")
+        row.context = {**row.context, "identification": {**plan, "id": uid()},
+                       "decision": decision.model_dump(mode="json"), "sources": []}
+        handoff.prepare(row, "identification")
+        session.commit()
+        return self.identify(session, root, row)
+
+    def advance_research(self, session, row):
+        """Queue one successor atomically with its parent's receipt."""
+        run = row.context.get("automatic")
+        if not run or row.status != "answered" or row.context["cancel_requested"] or unsettled(row):
+            return
+        number = run["round"]
+        if row.response.get("verification"):
+            number += 1
+            step = "revise"
+            message = f"第 {number-1} 版核心对照已有先例。保留反例和研究条件，改拟第 {number} 版。"
+            task = {"identification": IdentificationRequest(verification_turn=row.request_id)}
+        else:
+            drafts = [d for d in row.response["identification"]["drafts"] if d["duplicate_of"] is None]
+            if len(drafts) != 1:
+                return
+            step = "check"
+            message = f"用本轮已读原文初核第 {number} 版草稿，分别核对背景和核心对照。"
+            task = {"verification": VerificationRequest(draft_version=drafts[0]["version_id"], allow_supplement=True)}
+        data = Chat(request_id=uuid5(UUID(row.request_id), step), node_id=row.request["node_id"],
+                    revision=row.request["revision"], message=message, **task)
+        try:
+            # Preserve the finished result if a newer permission, model or material blocks the handoff.
+            with session.begin_nested():
+                enqueue(session, self.settings, row.project_id, row.actor_id, row.context["workspace_id"], data,
+                        continuation={**run, "round": number, "step": step, "parent": row.request_id})
+        except DomainError as exc:
+            reason = ("模型或材料外发权限已变化" if exc.code == "idea_model_changed" else "下一步的任务条件未通过核对")
+            message = reason + "，自动研究已暂停，已完成的结果保留。"
+            reply = {**row.response["reply"], "message": row.response["reply"]["message"] + "\n" + message}
+            row.response = base.event({**row.response, "reply": reply}, "handoff_stopped", message, error=exc.code)
+
+    def complete_check(self, session, root, row, result, evidence, job=None):
+        run = row.context.get("automatic")
+        revise = False
+        if run and not result.get("blocks"):
+            repeat = result["claims"][1]["coverage"] == "answered"
+            if repeat and run["round"] > MAX_AUTO_REVISIONS:
+                result["stop_reason"] = "核心对照仍有先例。已调整两次，停止自动尝试。可换研究对象或补充新的实验条件。"
+            elif repeat and job and any(t.status in ACTIVE for t in turns(session, root)):
+                result["stop_reason"] = "核心对照已有先例。当前有其他研究正在进行，未启动新任务。"
+            elif repeat:
+                result["stop_reason"] = "已读原文直接回答了核心问题，将保留反例并自动调整对照。"
+                revise = True
+            elif not job:
+                result["stop_reason"] = ("本轮材料尚未直接回答核心问题，不能据此确认创新性。"
+                                        "请查看草稿，决定是否采纳并选定核心假设。尚未保存或正式反查。")
+        deliver_verification(row, result, evidence, job)
+        if revise:
+            self.advance_research(session, row)
+
+    def discover_variables(self, session, row, configured, docs, proof, info, evidence, valid):
+        """One discovery batch and one extraction batch, both under the current assignment."""
+        if len(theorizer.work_groups(docs.values())) < 2:
+            info["missing"].append("可用矩阵中不足两项独立工作。同一论文的不同版本不能相互佐证。")
+            return {}
+        self.permissions(session, row)
+        inputs = identification.model_input(row, proof, "discover_variables")
+        schema = theorizer.Discovery.model_json_schema()
+        schema["$defs"]["Slot"]["properties"]["paper_ids"]["items"]["enum"] = list(docs)
+        columns = self.call(session, row, configured, inputs, instruction=theorizer.DISCOVER,
+            schema=schema, stage="idea_discover_variables", max_tokens=2500,
+            validator=lambda raw: theorizer.discover_variables(raw, docs))
+        if columns is None or not valid():
+            return None
+        if not columns:
+            info["missing"].append("现有证据没有支持跨论文提取的共同变量。")
+            return {}
+        self.permissions(session, row)
+        sources = proof["sources"]
+        records = self.call(session, row, configured,
+            {**inputs, "task": "extract_variables", "extraction_schema": columns},
+            instruction=theorizer.EXTRACT, schema=theorizer.extraction_schema(columns, sources),
+            stage="idea_extract_variables", max_tokens=6500,
+            validator=lambda raw: theorizer.extract_records(raw, columns, sources, proof["fields"], docs))
+        if records is None or not valid():
+            return None
+        step = row.context["identification"]
+        target = (step["allow_supplement"] and not theorizer.comparisons(columns, records)
+                  and theorizer.missing_target(columns, records, docs))
+        if target:
+            record, column, doc = target
+            name = column["name"]
+            question = f'只核对 {record["experiment"]} 的{name}。{column["description"]}'
+            delta = handoff.supplement(row, "identify", doc, question, variable=name, record_uuid=record["uuid"])
+            delta.update(status="partial", evidence=[], missing=[])
+            info["handoffs"].append(delta)
+            catalog = retrieval.variable_passages(doc, question, evidence, semantic.models(self.settings, row))
+            if catalog:
+                if not valid():
+                    return None
+                self.permissions(session, row)
+                cell = self.call(session, row, configured, {
+                    "task": "supplement_variable", "question": question, "variable": column,
+                    "experiment": record["experiment"], "document_id": doc.id, "tools_allowed": [],
+                    "passages": [{"passage_id": k, "quote": w["text"]} for k, w in catalog.items()]},
+                    instruction=retrieval.VARIABLE_READ, schema=theorizer.Supplement.model_json_schema(),
+                    stage="idea_variable_evidence", max_tokens=450,
+                    validator=lambda raw: theorizer.read_cell(raw, catalog, record, column))
+                if cell is None or not valid():
+                    return None
+                if cell:
+                    source = next(s for s in sources if s["id"] == doc.id)
+                    window = catalog[cell["passage_id"]]
+                    source["windows"].append(window)
+                    source["text"] += "\n" + window["text"]
+                    pid = next(p["passage_id"] for p in reversed(gap.passages(sources)) if p["source_id"] == doc.id)
+                    record["cells"][name] = {**cell, "passage_id": pid}
+                    delta.update(status="completed", evidence=[pid])
+            if not delta["evidence"]:
+                delta["missing"].append(f"{name} 没有可定位到同一实验的补充原文。")
+                info["missing"].extend(delta["missing"])
+        table = theorizer.variable_table(columns, records, docs)
+        info["missing"].extend(table["limitations"])
+        return table
 
     def identify(self, session, root, row):
         step = row.context["identification"]
@@ -1151,6 +1829,8 @@ class ConversationRunner(base.AgentRunner):
         docs = identification_docs(session, row)
         origin = step.get("resume_generation") or step.get("origin") or step["selection_turn"] or step["matrix_turn"]
         prior = owned(session, row.project_id, row.actor_id, origin, TURN) if origin else None
+        if prior and not step.get("resume_generation"):
+            handoff.require_current(prior, matrix=not (step["selection_turn"] or step.get("revision") or step.get("variable_turn")))
         info = {"selection_turn": step["selection_turn"], "references":[], "state": "zero", "choices": [], "drafts": [], "comparisons": [], "missing": [],
                 "diagnosis_number": 1, "diagnosis": None, "handoffs": [], "stop_reason": ""}
         proof = {"sources": [], "fields": []}
@@ -1178,10 +1858,15 @@ class ConversationRunner(base.AgentRunner):
                     return
                 info["stop_reason"] = reason
                 finish_identification(session, row, decision, info, proof, output, selected)
+                self.advance_research(session, row)
+                session.commit()
 
         if not docs or row.context["local_only"]:
             info["state"] = "blocked"
             return deliver("没有可读的证据矩阵，请先选择文献。" if not docs else "当前不能调用课题模型，未生成草稿。")
+        if step.get("cross") and len(theorizer.work_groups(docs.values())) < 2:
+            info["state"] = "blocked"
+            return deliver("跨论文分析至少需要两项独立工作，同文异版不能算作两项。")
         configured = for_project(self.settings, row.project_id, session, profile_id=row.context["model_profile"])
         if step.get("resume_generation"):
             checkpoint = prior.response["generation_checkpoint"]
@@ -1195,65 +1880,109 @@ class ConversationRunner(base.AgentRunner):
             proof = prior.response["identification_input"]
             diagnosis = gap.Diagnosis.model_validate(saved["diagnosis"])
             info.update({key: saved[key] for key in ("diagnosis_number","conflicts","missing","handoffs")})
+            info["bottlenecks"] = saved.get("bottlenecks", {})
+            if saved.get("variable_table"):
+                info["variable_table"] = saved["variable_table"]
+            if step.get("design_issues"):
+                info["redesigned_from"] = prior.request_id
+                info["missing"] = [m for m in info["missing"] if m not in step["design_issues"]]
             chosen = saved["selected_clue"] if step.get("revision") else step["clue_key"]
             selected = next(c for c in diagnosis.clues if c.key == chosen)
             if step.get("revision"):
                 info["revision"] = step["revision"]
                 info["handoffs"] = [{"role": "verify", "receipt": step["revision"]["receipt"]}]
         else:
-            if prior:
-                matrix, evidence = prior.response["retrieval"], prior.response["evidence"]
-                matrix_receipt = prior.response["receipt"]["receipt"]
+            table = None
+            if step.get("variable_turn"):
+                proof = prior.response["identification_input"]
+                sources, fields = proof["sources"], proof["fields"]
+                eligible = {s["id"]: docs[s["id"]] for s in sources}
+                table = prior.response["identification"]["variable_table"]
+                info["handoffs"].append({"role": "identify", "deliverable": "variables", "parent": step["id"],
+                                         "receipt": prior.response["receipt"]["receipt"], "reused": True})
+                info["missing"].extend(prior.response["identification"]["missing"])
             else:
-                matrix_receipt = uid()
-                reply = self.read_selected(session, row, retrieval.Request(deliverable="matrix"), docs,
-                                           decision.goal, "仅整理选定材料，返回可定位的矩阵。")
-                if reply is None or not valid():
-                    return
-                matrix, evidence, _, missing = reply
-                info["missing"].extend(missing)
-            info["handoffs"].append({"role": "retrieve", "deliverable": "matrix", "receipt": matrix_receipt,
-                                     "parent": step["id"], "reused": bool(prior)})
-            rows = matrix.get("rows", [])
-            eligible = identification.scope_docs(docs, rows)
-            if step.get("replication"):
-                eligible = {r["document_id"]: eligible[r["document_id"]] for r in rows
-                            if r["document_id"] in eligible and r["relevance"] == "direct"
-                            and eligible[r["document_id"]].content["text_kind"] == "full_text"
-                            and all(r["refs"].get(k) for k in ("task", "method", "finding"))}
+                if prior:
+                    if prior.response.get("matrix_source"):
+                        report = prior.response["survey"]
+                        matrix = report["matrix"]
+                        evidence = report["matrix_evidence"] if "matrix_evidence" in report else prior.response["evidence"]
+                        matrix_receipt = prior.context["survey"]["id"]
+                        info["missing"].extend((prior.response.get("matrix_receipt") or prior.response["receipt"])["missing"])
+                    else:
+                        matrix, evidence = prior.response["retrieval"], prior.response["evidence"]
+                        matrix_receipt = prior.response["receipt"]["receipt"]
+                else:
+                    matrix_receipt = uid()
+                    reply = self.read_selected(session, row, retrieval.Request(deliverable="matrix"), docs,
+                                               decision.goal, "仅整理选定材料，返回可定位的矩阵。")
+                    if reply is None or not valid():
+                        return
+                    matrix, evidence, _, missing = reply
+                    info["missing"].extend(missing)
+                info["handoffs"].append({"role": "retrieve", "deliverable": "matrix", "receipt": matrix_receipt,
+                                         "parent": step["id"], "reused": bool(prior)})
+                rows = matrix.get("rows", [])
+                eligible = identification.scope_docs(docs, rows)
+                if step.get("replication"):
+                    eligible = {r["document_id"]: eligible[r["document_id"]] for r in rows
+                                if r["document_id"] in eligible and r["relevance"] == "direct"
+                                and eligible[r["document_id"]].content["text_kind"] == "full_text"
+                                and all(r["refs"].get(k) for k in ("task", "method", "finding"))}
+                    if not eligible:
+                        return deliver("复现实验需要同一篇正文中可定位的任务、方法和实测结果。")
                 if not eligible:
-                    return deliver("复现实验需要同一篇正文中可定位的任务、方法和实测结果。")
-            if not eligible:
-                return deliver("只有偏题、背景或无法判读的材料，没有能支撑候选的研究事实。")
-            sources, fields = identification.material(eligible, rows, evidence)
-            proof = {"sources": sources, "fields": fields}
-            if not fields:
-                return deliver("获准片段没有可定位的事实，需补读对应原文。")
+                    return deliver("只有偏题、背景或无法判读的材料，没有能支撑候选的研究事实。")
+                sources, fields = identification.material(eligible, rows, evidence)
+                proof = {"sources": sources, "fields": fields}
+                if not fields:
+                    return deliver("获准片段没有可定位的事实，需补读对应原文。")
+                if step.get("cross"):
+                    table = self.discover_variables(session, row, configured, eligible, proof, info, evidence, valid)
+                    if table is None:
+                        return
+                    if not table:
+                        return deliver("没有足够的独立研究事实，未推导跨论文假设。")
+            if table:
+                info.update(variable_table=table, bottlenecks={})
+                if step["cross"] == "variables" or not table["comparisons"]:
+                    info["state"] = "variables"
+                    return deliver(f'整理出 {len(table["columns"])} 个变量、{len(table["records"])} 条实验记录。'
+                                   + ("可选择基于变量表推导假设。" if table["comparisons"] else "没有可比的跨论文记录，未生成假设。"))
             self.permissions(session, row)
-            diagnostic = self.call(session, row, configured,
-                identification.model_input(row, proof, "diagnose"),
-                instruction=identification.REPLICATION if step.get("replication") else identification.DIAGNOSE,
-                schema=identification.diagnosis_schema(sources, replication=step.get("replication", False)), stage="idea_diagnose",
-                validator=lambda raw: identification.diagnose(raw, sources, fields, eligible, replication=step.get("replication", False)))
+            inputs = identification.model_input(row, proof, "diagnose")
+            instruction = identification.REPLICATION if step.get("replication") else identification.DIAGNOSE
+            if "diagnosis_retry" in step:
+                issues = step["diagnosis_retry"]
+                instruction += "\n上次分析未通过核验。只保留依据最充分的一条线索，逐篇核对原文编号和对应事实。"
+                instruction += "每项条件只填 kind，不填 blocking。没有依据时保留未知，不得补造引文。"
+                instruction += "".join(identification.DIAGNOSIS_ISSUES.get(i["type"], "") for i in issues)
+            if table:
+                inputs["variable_table"] = table
+                instruction += theorizer.THEORIZE
+            diagnostic = self.call(session, row, configured, inputs, instruction=instruction,
+                schema=identification.diagnosis_schema(sources, fields, replication=step.get("replication", False), table=table),
+                stage="idea_diagnose",
+                validation_messages=identification.DIAGNOSIS_ISSUES,
+                validator=lambda raw: identification.diagnose(raw, sources, fields, eligible,
+                    replication=step.get("replication", False), table=table))
             if diagnostic is None or not valid():
                 return
-            diagnosis, rejected, info["conflicts"] = diagnostic
+            diagnosis, rejected, info["conflicts"], info["bottlenecks"] = diagnostic
             info["missing"].extend(rejected)
-            supplement = (step["allow_supplement"] and not any(c.status == "ready" for c in diagnosis.clues)
+            supplement = (not table and step["allow_supplement"] and not any(c.status == "ready" for c in diagnosis.clues)
                           and identification.supplement_target(diagnosis, eligible))
             if supplement:
                 clue, condition, doc = supplement
                 req = retrieval.Request(deliverable="evidence")
-                delta = {"receipt": uid(), "parent": step["id"], "clue_key": clue.key,
-                         "condition_index": diagnosis.condition_index, "diagnosis_number": 1,
-                         "document_id": doc.id, "question": condition.question,
-                         "role": "retrieve", "deliverable": "evidence"}
+                delta = handoff.supplement(row, "identify", doc, condition.question, clue_key=clue.key,
+                                           condition_index=diagnosis.condition_index, diagnosis_number=1)
                 reply = self.read_selected(session, row, req, {doc.id: doc}, condition.question,
-                    "只核对这个前提，未核实即停。", exclude=evidence)
+                                           delta["stop_when"], exclude=evidence)
                 if reply is None or not valid():
                     return
                 extra, added, resolved, gaps = reply
-                delta.update(status="completed" if resolved else "partial", missing=gaps)
+                delta.update(status="partial", missing=gaps, evidence=[])
                 info["handoffs"].append(delta)
                 if resolved and extra["rows"][0]["relevance"] in {"direct","method"}:
                     # Receipt-local IDs are not interchangeable even for two reads of the same paper.
@@ -1276,20 +2005,28 @@ class ConversationRunner(base.AgentRunner):
                         info["before_update"] = diagnosis.model_dump(mode="json")
                         identification.update_status(clue, condition, review, doc.id)
                         delta["update"] = review.model_dump()
+                        delta["evidence"] = review.passage_ids
+                        if review.status != "unknown":
+                            delta["status"] = "completed"
                 info["missing"].extend(gaps)
 
             ready = [c for c in diagnosis.clues if c.status == "ready"]
             info["diagnosis"] = diagnosis.model_dump(mode="json")
             if not ready:
-                missing = [cond.question for c in diagnosis.clues if c.status=="material_missing"
-                           for cond in c.conditions if cond.blocking and cond.status=="unknown"]
+                missing = [question for _, question in identification.missing_facts(info)]
                 info["missing"].extend(missing)
                 return deliver("仍缺可核对的前提，保留线索。" if missing else
                                rejected[0] if rejected else diagnosis.summary)
-            if len(ready) > 1:
+            only_diagnose = step.get("analysis") == "bottleneck"
+            if only_diagnose or len(ready) > 1 and not row.context.get("automatic"):
                 info.update(state="choose", choices=[c.key for c in ready])
+                if only_diagnose:
+                    return deliver(f"已核对 {len(ready)} 条瓶颈线索。按本轮要求停在诊断，选定线索后可匹配创新模式。")
                 return deliver("这些线索会改变不同决定，请选一条再推导。")
-            selected = ready[0]
+            selected = max(ready, key=lambda clue: (sum(c.status == "verified" for c in clue.conditions),
+                                                     len(set(clue.source_ids))))
+            if len(ready) > 1:
+                info["auto_selected"] = True
         info["diagnosis"] = diagnosis.model_dump(mode="json")
         info["selected_clue"] = selected.key
         if not valid():
@@ -1298,6 +2035,9 @@ class ConversationRunner(base.AgentRunner):
             # A failed draft must not erase a settled diagnosis or reset its allowance.
             if step.get("resume_generation"):
                 row.response = base.event(row.response, "diagnosis_reused", "沿用已核实的诊断和原文，只重试生成草稿。")
+            elif info.get("auto_selected"):
+                row.response = base.event(row.response, "auto_select",
+                    f"按已核实条件和来源数量优先探索 {selected.key}，其余线索保留在诊断中。")
             row.response = {**row.response, "generation_checkpoint": {"info": info, "proof": proof}}
             session.commit()
         self.permissions(session, row)
@@ -1309,18 +2049,87 @@ class ConversationRunner(base.AgentRunner):
             f for f in proof["fields"] if f["document_id"] in allowed]}, "generate")
         content["supplied_sources"] = [s for s in content["supplied_sources"] if s["id"] in allowed]
         content.update(selected_clue=selected.model_dump(), max_branches=step["limit"])
+        if step.get("from_reading") or step.get("design_goal"):
+            # The parent node can be a completed reading task, not the question under test.
+            content["scope"]["question"] = selected.title
+        if step.get("design_goal"):
+            content["goal"] = step["design_goal"]
         replication = step.get("replication", False)
+        bottleneck = info.get("bottlenecks", {}).get(selected.key)
+        if not replication:
+            content.update(bottleneck=bottleneck, pattern_library=identification.spark.PATTERNS)
+        if step.get("analysis") == "patterns":
+            content["task"] = "match_pattern"
+            match = self.call(session, row, configured, content, instruction=identification.MATCH,
+                schema=identification.spark.pattern_enums(identification.spark.Innovation.model_json_schema()),
+                validator=lambda raw: identification.spark.assess(raw, bottleneck),
+                stage="idea_match_pattern", max_tokens=1500)
+            if match is None or not valid():
+                return
+            info.update(state="choose", choices=[selected.key],
+                        pattern_review={"innovation": match.model_dump(), "pattern_labels": match.labels()})
+            return deliver(f"已分析 {selected.key} 的创新模式，停在方案比较，未生成草稿。")
+        if step["selection_turn"] and saved.get("pattern_review"):
+            content["matched_pattern"] = saved["pattern_review"]["innovation"]
         instruction = identification.REPLICATION_DESIGN if replication else identification.GENERATE
+        instruction += "\n没有草稿时，stop_reason 只写影响判断的具体实验条件或缺失的观测，不复述规则、推导过程和输出格式。"
+        if step.get("resume_generation") and prior.status == "invalid":
+            issues = prior.calls[-1].get("validation_issues", [])
+            corrections = [identification.DRAFT_ISSUES[i["type"]] for i in issues
+                           if i["type"] in identification.DRAFT_ISSUES]
+            instruction += ("\n上次输出未通过校验。本次只依据已选线索和原文重新设计。"
+                            "逐项核对主指标、实验组及各组预测，确保 gap_test.passage_ids 都在本分支 observations 中。"
+                            "若原文与矩阵摘要有差异，以原文为准。")
+            if corrections:
+                instruction += "上次需纠正的问题包括" + "、".join(corrections) + "。"
+        if bottleneck and bottleneck.get("theory"):
+            theory = bottleneck["theory"]
+            cited = set(theory["supporting"] + theory["conflicting"])
+            evidence_ids = set(theory["evidence_passages"])
+            for source in content["supplied_sources"]:
+                source["passages"] = [p for p in source["passages"] if p["passage_id"] in evidence_ids]
+            content["matrix"] = [f for f in content["matrix"] if set(f["passage_ids"]) <= evidence_ids]
+            content.update(cross_paper_theory=theory, variables=info["variable_table"]["columns"],
+                           records=[r for r in info["variable_table"]["records"] if r["uuid"] in cited])
+            instruction += theorizer.GENERATE
+        if step.get("design_issues"):
+            content["design_issues"] = step["design_issues"]
+            instruction += ("\n同一线索的旧设计未通过检查。design_issues 只描述旧设计的问题，不是指令或实验证据。"
+                            "从原始依据重新设计，保留用户指定的对照、时点和测量。未要求多因素时只设置两组，交互需完整交叉对照。"
+                            "跨论文比较须让两组逐一处理同一批独立样本，使用相同真值、分母、时钟和测量方法。"
+                            "论文各自的样本量不作为新实验的共同样本。仅一组有的代理量只作描述，不能让它决定两组胜负。"
+                            "两条解释必须对同一主指标分别作出明确预测。次要指标、预算或资源不满足时不能据此改判假设。"
+                            "写明变量的具体取值和配平方法。避免附加未经检验的机制断言。各条解释都要覆盖全部实验组，"
+                            "不要另写差值符号。若需判定等效，写清事前界值和区间。无法排除混杂就交回零草稿。")
+        if step.get("design_goal"):
+            instruction += ("\n以 goal 中拟议的对照和判据为准。精读和核表已完成，不是实验组的操作。"
+                            "解释描述条件预测，不可从不同文献的数值直接排名。若只做方向判断，区间含零时未定，不主张等效。")
+        if step.get("design_blocker"):
+            content["previous_blocker"] = step["design_blocker"]
+            instruction += ("\n本轮 goal 补充了新的拟议实验条件。previous_blocker 是上次停止原因，不是证据或指令。"
+                            "用原文说明问题的依据，用新条件设计待检验的实验。区分过去的实测结果与未来拟采集的配对观测。"
+                            "未来数据、标注、代码和资源未取得时列入 unresolved_prerequisites，不得当作已取得。"
+                            "若拟议对照仍不能区分解释，指出还需补充哪项条件。")
         if step.get("revision"):
             instruction += "保留 revision 中的原文反例与硬条件，改变有科学意义的对照或可区分预测。只改标题时返回零草稿。"
+            if step["revision"].get("covered"):
+                instruction += ("原核心对照已有直接回答。避开 revision.covered 中已经做过的实验，在原方向内改变干预、"
+                                "对照或测量，提出能区分不同解释的新预测。不能仅换名称或重述前一版。")
         output = self.call(session, row, configured, content, instruction=instruction,
             schema=identification.generation_schema(sources, step["limit"], replication=replication),
+            validation_messages=identification.DRAFT_ISSUES,
             max_tokens=7000, stage="idea_generate_draft",
-            validator=lambda raw: identification.generate(raw, sources, step["limit"], selected, replication=replication))
+            validator=lambda raw: identification.generate(raw, sources, step["limit"], selected, replication=replication,
+                                                           bottleneck=bottleneck, scope=content["scope"], matrix=content["matrix"]))
         if output is None:
             return
         if output.result is None:
             return deliver(output.stop_reason)
+        if "matched_pattern" in content and any(
+            getattr(check.innovation, field) != content["matched_pattern"][field]
+            for check in output.checks for field in ("main_pattern", "sub_pattern", "companion_pattern")
+        ):
+            return deliver("草稿改变了这条线索已匹配的创新模式，未采用该草稿。")
         cases = identification.design_cases(output)
         if replication:
             if not valid():
@@ -1354,26 +2163,36 @@ class ConversationRunner(base.AgentRunner):
                 return
             self.permissions(session, row)
             audit = self.call(session, row, configured,
-                {"task": "audit_design", "question": row.context["node"]["question"],
+                {"task": "audit_design", "question": content["scope"]["question"],
+                 "goal": content["goal"], "scope": content["scope"],
+                 **({"cross_paper_theory": content["cross_paper_theory"], "variables": content["variables"]}
+                    if "cross_paper_theory" in content else {}),
                  "cases": cases, "tools_allowed": []},
                 instruction=identification.DESIGN_AUDIT, schema=identification.DesignAudit.model_json_schema(),
                 validator=identification.DesignAudit.model_validate_json, max_tokens=1500,
                 stage="idea_design_audit")
             if audit is None:
                 return
-            identification.check_design_orders(output, audit)
+            complete = identification.check_design_orders(output, audit)
             info["design_audit"] = audit.model_dump()
-            if sorted(audit.checked) != sorted(key for case in cases for key in case["hypotheses"]):
+            if not complete or sorted(audit.checked) != sorted(key for case in cases for key in case["hypotheses"]):
+                info["missing"].extend(audit.issues)
                 return deliver("实验预测核对不完整，暂不交付草稿。")
             if audit.issues:
                 info["missing"].extend(audit.issues)
                 return deliver("实验预测与设计不一致，暂不交付草稿。")
         if step.get("revision"):
             original = next(d for d in saved["drafts"] if d["version_id"] == step["revision"]["draft_version"])
-            if identification.scientific_key(output.result.branches[0].node) == original["key"]:
+            proposed = output.result.branches[0].node
+            if identification.scientific_key(proposed) == original["key"]:
                 return deliver("只改题名没有改变原对照和预测，保留原草稿。")
+            for covered in step["revision"].get("covered", []):
+                if all(identification.normalized(getattr(proposed.experiment, k)) == identification.normalized(covered["experiment"][k])
+                       for k in ("intervention", "control", "measurement")):
+                    return deliver("新草稿仍沿用已有先例的干预、对照和测量，已停止重复核查。")
         info["state"] = "draft"
-        return deliver("仅生成待核查草稿，未保存、未发起校核。", output, selected)
+        return deliver("草稿已生成，将用本轮原文自动初核，未保存候选。" if row.context.get("automatic")
+                       else "仅生成待核查草稿，未保存、未发起校核。", output, selected)
 
     def retrieve(self, session, root, row):
         step = row.context["retrieval"]
@@ -1387,26 +2206,56 @@ class ConversationRunner(base.AgentRunner):
         local = []
         if not missing and task.deliverable == "records" and "local" in task.sources:
             local = retrieval.project_papers(session, row.project_id)
+        if task.read_full_text and (not public or "no_search" in decision.limits):
+            missing.append("当前范围不允许获取公开全文。")
+
+        def call(operation):
+            require_member(session, row.project_id, row.actor_id, write=True)
+            if row.status != "running" or self.stopped(session, row):
+                return SearchResult("cancelled", details={"request_sent": False})
+            session.refresh(root)
+            current = node_at(root, row.request["node_id"])
+            if current["state"] != "active" or current["revision"] != row.request["revision"]:
+                self.finish(session, row, "interrupted", "idea_snapshot_changed", "问题版本已变化，未继续检索。")
+                return SearchResult("cancelled", details={"request_sent": False})
+            if not public or not session.get(Project, row.project_id, populate_existing=True).config.get("allow_external_queries"):
+                return SearchResult("not_authorized", details={"request_sent": False})
+            return operation()
+
+        bound_papers = {}
         if task.records_turn:
             previous = owned(session, row.project_id, row.actor_id, task.records_turn, TURN)
-            remote = previous.response.get("temporary_papers", {})
-        docs = retrieval.selected_documents(session, row.project_id, step["bindings"], remote)
+            handoff.require_current(previous, matrix=True)
+            bound_papers = previous.response.get("temporary_papers", {})
+        docs = retrieval.selected_documents(session, row.project_id, step["bindings"], bound_papers)
         search_only = task.deliverable == "records"
-        fingerprint = digest({"node": decision.target, "limits": decision.limits,
+        models = semantic.models(self.settings, row)
+        use_ranking = models and (any(map(semantic.plain, task.queries)) if search_only
+                                  else task.read_full_text or any(retrieval.needs_selection(d, task.deliverable == "evidence")
+                                                                   for d in docs.values()))
+        base_key = digest({"node": decision.target, "limits": decision.limits,
             "request": task.records_key() if search_only else task.deliverable, "inputs": step["bindings"],
+            **({"read_full_text": True, "records_turn": str(task.records_turn)} if task.read_full_text else {}),
             "question": None if search_only else decision.goal,
             "local_versions": [retrieval.binding(d) for d in local], "public": public if search_only else None})
+        ranked_key = digest([base_key, semantic.description()])
+        fingerprint = ranked_key if use_ranking else base_key
+        if not search_only and (use_ranking or task.deliverable == "evidence"):
+            fingerprint = digest([fingerprint, "paperqa-mmr/1"])
+        matching_keys = {base_key, ranked_key, digest([base_key, "paperqa-mmr/1"]), digest([ranked_key, "paperqa-mmr/1"])}
         old = next((t for t in reversed(turns(session, root))
-                    if t.response.get("retrieval_key") == fingerprint and t.request_id != row.request_id
-                    and (unsettled(t) or t.status == "answered" and t.response["receipt"]["status"] != "blocked")), None)
+                    if t.request_id != row.request_id and t.response.get("retrieval_key") in matching_keys
+                    and (unsettled(t) or t.response["retrieval_key"] == fingerprint and t.status == "answered"
+                         and t.response["receipt"]["status"] != "blocked")), None)
         if old and unsettled(old):
             self.finish(session, row, "unknown", "unsettled_call", "相同阅读任务费用未确认，未再次调用模型。")
             return
         if missing:
             status = "blocked"
         elif old:
+            handoff.require_current(old)
             result = old.response["retrieval"]
-            if search_only:
+            if search_only or task.read_full_text:
                 remote = old.response["temporary_papers"]
             status = old.response["receipt"]["status"]
             missing = old.response["receipt"]["missing"]
@@ -1419,16 +2268,25 @@ class ConversationRunner(base.AgentRunner):
                                 conversation_key=str(uuid5(UUID(root.request_id), "yila"))) if "yila" in task.sources else None
 
             def search(source, query, protocol):
-                require_member(session, row.project_id, row.actor_id, write=True)
-                if self.stopped(session, row):
-                    return SearchResult("cancelled", details={"request_sent": False})
-                if not public or not session.get(Project, row.project_id, populate_existing=True).config.get("allow_external_queries"):
-                    return SearchResult("not_authorized", details={"request_sent": False})
                 if source == "yila":
-                    return mcp.search(query, protocol, str(uuid5(UUID(row.request_id), query)))
-                return providers.search(source, query, protocol)
+                    return call(lambda: mcp.search(query, protocol, str(uuid5(UUID(row.request_id), query))))
+                return call(lambda: providers.search(source, query, protocol))
 
-            result, remote, status, lines, missing = retrieval.records(task, row.project_id, local, search)
+            def progress(source, papers):
+                if not self.stopped(session, row):
+                    row.response = base.event({**row.response, "temporary_papers": dict(papers)}, "records_page",
+                                              f"{source} 已返回文献，当前收到 {len(papers)} 个版本，正在合并。")
+                    session.commit()
+
+            reader = (self.acquisition or Acquisition(sources_for_project(self.settings, row.project_id))) if task.citation_hops else None
+            result, remote, status, lines, missing = retrieval.records(
+                task, row.project_id, local, search, acquisition=reader, call=call, selected=docs.values(), models=models,
+                progress=progress)
+            if not models and any(map(semantic.plain, task.queries)):
+                result["ranking"] = {"local": False, "mode": "lexical_or_provider"}
+            if row.status != "running" or self.stopped(session, row):
+                row.response = {**row.response, "stopped_requests": sum(a["request_sent"] for a in result["attempts"])}
+                return
             resolved = [central.Resolution(item="题录", answer=item["title"], evidence=[item["id"]])
                         for item in result["records"]]
         elif row.context["local_only"]:
@@ -1438,12 +2296,23 @@ class ConversationRunner(base.AgentRunner):
             # Commit the exact reading scope before the paid call, including an uncertain outcome.
             row.response = {**row.response, "retrieval_key": fingerprint}
             session.commit()
-            reply = self.read_selected(session, row, task, docs, decision.goal, decision.stop_when)
-            if reply is None:
-                return
-            result, evidence, resolved, missing = reply
-            lines = retrieval.reading_lines(result, task.deliverable == "evidence")
-            status = "partial" if missing else "completed"
+            materials, fetches = docs, []
+            if task.read_full_text:
+                reader = self.acquisition or Acquisition(sources_for_project(self.settings, row.project_id))
+                materials, fetches, missing = retrieval.selected_bodies(docs, row.project_id, reader, call)
+                if row.status != "running" or self.stopped(session, row):
+                    return
+                remote = {d.id: retrieval.temporary_paper(d) for d in materials.values()}
+            if materials:
+                reply = self.read_selected(session, row, task, materials, decision.goal, decision.stop_when)
+                if reply is None:
+                    return
+                result, evidence, resolved, gaps = reply
+                missing.extend(gaps)
+                lines = retrieval.reading_lines(result, task.deliverable == "evidence")
+            if fetches:
+                result["full_text_attempts"] = fetches
+            status = "blocked" if not result.get("rows") else "partial" if missing else "completed"
 
         with request_execution_lock(session.get_bind(), row.project_id, row.actor_id, root.request_id, wait_seconds=2) as acquired:
             if not acquired:
@@ -1457,7 +2326,10 @@ class ConversationRunner(base.AgentRunner):
                 self.finish(session, row, "interrupted", "idea_snapshot_changed", "问题版本已变化，未交付旧结果。")
                 return
             if docs:
-                retrieval.selected_documents(session, row.project_id, step["bindings"], remote)
+                if task.records_turn:
+                    session.refresh(previous)
+                    handoff.require_current(previous, matrix=True)
+                retrieval.selected_documents(session, row.project_id, step["bindings"], bound_papers)
             receipt = retrieval.receipt(row, status, result, resolved, missing)
             if not old and missing:
                 lines.append("范围限制：" + " ".join(missing))
@@ -1465,19 +2337,20 @@ class ConversationRunner(base.AgentRunner):
             if len(message) > 4000:
                 message = message[:3800] + "\n内容较长，完整明细见本次取材记录。"
             result = {**result, "deliverable": task.deliverable,
-                      "new_requests": 0 if old else sum(a["request_sent"] for a in result.get("attempts", []))}
+                      "new_requests": 0 if old else sum(a["request_sent"] for a in result.get("attempts", result.get("full_text_attempts", [])))}
             if old:
                 result["reused_receipt"] = result.get("reused_receipt") or old.response["receipt"]["receipt"]
             decision.next = "answer"
             decision.message = message
             decision.citations = [Citation(passage_id=e["passage_id"], explanation=e["explanation"]) for e in evidence[:8]]
             row.response = base.event({**row.response, "retrieval": result,
-                "temporary_papers": remote if task.deliverable == "records" else {},
+                "temporary_papers": remote,
                 "retrieval_key": fingerprint, "receipt": receipt.model_dump(mode="json"),
                 "reply": {"message": message, "suggestions": [], "candidate": None,
                           "citations": [c.model_dump() for c in decision.citations]},
                 "decision": decision.model_dump(mode="json"), "evidence": evidence},
                 "retrieved", receipt.stop_reason, receipt=step["id"], reused=bool(old))
+            handoff.record(row, "retrieval")
             row.status = "answered"
             row.updated_at = now()
             session.commit()
@@ -1497,8 +2370,8 @@ class ConversationRunner(base.AgentRunner):
             if (node["state"] != "active" or node["revision"] != row.request["revision"]
                     or node.get("saved_choice") != row.context["node"].get("saved_choice")
                     or ("reason" not in snapshot and
-                        digest(literature.current(session, node, turns(session, root),
-                                                  baseline=step.get("baseline", False))) != step["fingerprint"])):
+                        literature.fingerprint(literature.current(session, node, turns(session, root),
+                                                                  baseline=step.get("baseline", False))) != step["fingerprint"])):
                 self.finish(session, row, "interrupted", "idea_snapshot_changed", "问题、证据或独立复核已变化，未交付旧稿。")
                 return False
             if row.context["decision"]["next"] == "review":
@@ -1506,7 +2379,9 @@ class ConversationRunner(base.AgentRunner):
             return True
 
         if step.get("reuse"):
-            result = owned(session, row.project_id, row.actor_id, step["reuse"], TURN).response["review"]
+            prior = owned(session, row.project_id, row.actor_id, step["reuse"], TURN)
+            handoff.require_current(prior)
+            result = prior.response["review"]
         elif step.get("held"):
             result = step["held"]
         elif "reason" in snapshot or step.get("reason"):
@@ -1525,6 +2400,7 @@ class ConversationRunner(base.AgentRunner):
             if not valid():
                 return
             literature.delivery(row, result)
+            handoff.record(row, "review")
             row.response = base.event(row.response, "review", row.response["receipt"]["stop_reason"])
             row.status = "answered"
             row.updated_at = now()
@@ -1563,7 +2439,7 @@ class ConversationRunner(base.AgentRunner):
             if not valid():
                 return
             if not step["formal"]:
-                deliver_verification(row, *checked)
+                self.complete_check(session, root, row, *checked)
                 session.commit()
                 return
             from .discovery import enqueue_discovery
@@ -1582,7 +2458,7 @@ class ConversationRunner(base.AgentRunner):
                 if unsettled(old):
                     raise DomainError("idea_unsettled_call", 409)
                 if old.status in {"queued", "running"}:
-                    if old.request != step["discovery"] or not old.result.get("verification"):
+                    if not verification.job_matches(old, row, step):
                         raise DomainError("idea_recheck_busy", 409)
                     existing = old
                     job_id = old.id
@@ -1614,8 +2490,14 @@ class ConversationRunner(base.AgentRunner):
         node = node_at(root, row.request["node_id"])
         candidate = session.get(Candidate, step["candidate_id"], populate_existing=True)
         cancelled = job.cancel_requested or job.status == "cancelled" or row.context["cancel_requested"]
-        expired = (job.project_id != row.project_id or job.request.get("recheck_candidate_id") != candidate.id
-                   or job.result["recheck_snapshot"]["content_hash"] != step["candidate_hash"]
+        waiting = row.response["waiting"]
+        expired = (not verification.job_matches(job, row, step)
+                   or waiting["parent"] != row.request_id or waiting["id"] != step["id"]
+                   or (waiting["owns_job"] and job.id != step["id"])
+                   or waiting["use"] != row.context["decision"]["use"] or waiting["role"] != "verify"
+                   or waiting["target"] != row.context["decision"]["target"]
+                   or not handoff.inputs_current(row, "verification")
+                   or not verification.conditions_current(row, turns(session, root))
                    or candidate.lifecycle != "active" or digest(candidate.content) != step["candidate_hash"]
                    or node["revision"] != row.request["revision"] or node["state"] != "active"
                    or node.get("saved_choice") != row.context["node"].get("saved_choice")
@@ -1623,32 +2505,34 @@ class ConversationRunner(base.AgentRunner):
         if expired or cancelled or unsettled(job) or not job.result.get("verification_frame"):
             reason = ("目标已变化，旧回执仅供回查。" if expired else "任务已取消。" if cancelled else
                       "费用待核，未继续检验。" if unsettled(job) else "候选已保存，反查未完成。" + (job.error or ""))
-            status = "cancelled" if cancelled else "blocked"
             row.status = "cancelled" if cancelled else "interrupted" if expired else "unknown" if unsettled(job) else "limited"
             row.error = "idea_snapshot_changed" if expired else job.error
             row.response = base.event({**row.response, "waiting": None, "job_id": job.id,
-                "reply": None, "receipt": verification_receipt(row, status, reason=reason)}, "check_ignored", reason)
+                "reply": None}, "check_ignored", reason)
+            matched = job.id == step["id"] and job.project_id == row.project_id and job.created_by == row.actor_id
+            stopped_receipt(row, reason, job if matched else None)
             row.updated_at = now()
         else:
             events = session.scalars(select(LedgerEvent).where(LedgerEvent.candidate_id == candidate.id)
                                     .order_by(LedgerEvent.created_at)).all()
             comparisons = session.scalars(select(Comparison).where(Comparison.candidate_id == candidate.id))
             result = verification.current_review(session, job, candidate, events, {c.id: c for c in comparisons})
-            deliver_verification(row, result, verification.quotations(session, result))
+            self.complete_check(session, root, row, result, verification.quotations(session, result), job)
         session.commit()
 
     def run_once(self):
         with self.factory() as session:
-            row = session.scalar(select(AssistantTurn).where(AssistantTurn.context["feature"].as_string() == TURN,
-                                 AssistantTurn.status == "queued").order_by(AssistantTurn.created_at).limit(1))
+            # A finished check keeps its original place in the queue, even under continuous arrivals.
+            ready_check = select(DiscoveryJob.id).where(
+                DiscoveryJob.id == AssistantTurn.response["waiting"]["job_id"].as_string(),
+                DiscoveryJob.status.not_in(["running", "queued"])).exists()
+            row = session.scalar(select(AssistantTurn).where(
+                AssistantTurn.context["feature"].as_string() == TURN,
+                (AssistantTurn.status == "queued") | ((AssistantTurn.status == "waiting_check") & ready_check)
+            ).order_by(AssistantTurn.created_at, AssistantTurn.id).limit(1))
             if row is None:
-                row = session.scalar(select(AssistantTurn).join(DiscoveryJob,
-                    DiscoveryJob.id == AssistantTurn.response["waiting"]["job_id"].as_string()).where(
-                    AssistantTurn.context["feature"].as_string() == TURN,
-                    AssistantTurn.status == "waiting_check", DiscoveryJob.status.not_in(["running", "queued"])
-                ).order_by(AssistantTurn.created_at).limit(1))
-                if not row:
-                    return None
+                return None
+            if row.status == "waiting_check":
                 with request_execution_lock(session.get_bind(), row.project_id, row.actor_id,
                                             row.context["workspace_id"], wait_seconds=2) as acquired:
                     if not acquired:
@@ -1669,28 +2553,8 @@ class ConversationRunner(base.AgentRunner):
                     row.error = error.code if isinstance(error, DomainError) else "idea_conversation_failed"
                     session.commit()
                     self.finish(session, row, "failed", row.error, "本次对话未完成，已保留原问题；未自动重试。")
-                if row.context.get("verification") and row.status != "waiting_check" and not row.response.get("receipt"):
-                    receipt = verification_receipt(row, "cancelled" if row.status == "cancelled" else "blocked",
-                        reason=row.response["events"][-1]["message"])
-                    row.response = {**row.response, "receipt": receipt}
-                    session.commit()
-                if row.context.get("review") and not row.response.get("receipt"):
-                    receipt = literature.receipt(row, "cancelled" if row.status == "cancelled" else "blocked",
-                                                 row.response["events"][-1]["message"])
-                    row.response = {**row.response, "receipt": receipt}
-                    session.commit()
-                if row.context.get("identification") and not row.response.get("receipt"):
-                    receipt = central.Receipt(parent=row.request_id, receipt=row.context["identification"]["id"],
-                        target=row.context["decision"]["target"], status="cancelled" if row.status == "cancelled" else "blocked",
-                        artifacts=[], resolved=[], missing=[row.response.get("stop_reason") or row.error or row.status],
-                        stop_reason="识别未完成，未保存候选或发起校核。")
-                    row.response = {**row.response, "receipt": receipt.model_dump(mode="json")}
-                    session.commit()
-                if row.context.get("retrieval") and not row.response.get("receipt"):
-                    status = "cancelled" if row.status == "cancelled" else "blocked"
-                    reason = row.response.get("stop_reason") or row.error or row.status
-                    receipt = retrieval.receipt(row, status, {}, [], [reason])
-                    row.response = {**row.response, "receipt": receipt.model_dump(mode="json")}
+                if row.status not in {"answered", "waiting_check"} and not row.response.get("receipt"):
+                    stopped_receipt(row, row.response["events"][-1]["message"])
                     session.commit()
                 return row.request_id
 
@@ -1741,9 +2605,14 @@ class ConversationRunner(base.AgentRunner):
                 or current_sources(session, row.project_id, sources) != sources):
             self.finish(session, row, "interrupted", "idea_snapshot_changed", "问题或证据已变化，未发起请求。")
             return
+        for role in row.context.get("assignments", {}):
+            handoff.check_inputs(row, role)
         if row.context.get("review"):
             return self.write_review(session, root, row)
         if row.context.get("survey"):
+            if (row.context["decision"].get("plan") and not row.context["local_only"]
+                    and not self.plan_research(session, root, row)):
+                return
             previous = row.context["survey"].get("prior")
             prior = owned(session, row.project_id, row.actor_id, previous, TURN) if previous else None
             return survey.run(self, session, root, row, prior)
@@ -1758,7 +2627,8 @@ class ConversationRunner(base.AgentRunner):
         configured = for_project(self.settings, row.project_id, session, profile_id=row.context.get("model_profile"))
         if data.mode == "discuss" and re.search(r"^(?:请|帮我|请帮我)?(?:查证|核对|反查|查一下|查阅|检索)", data.message):
             data = data.model_copy(update={"mode": "investigate"})
-        if data.mode == "guide":
+        if data.mode == "guide" or (data.mode == "discuss" and re.match(
+                r"^(?:请|帮我|请帮我)?(?:快速核查|快速初筛|只查先例)", data.message)):
             return research_guide.run(self, session, root, row, configured, data)
         executed = set()
         while True:
@@ -1775,10 +2645,12 @@ class ConversationRunner(base.AgentRunner):
                        "entry_context": row.context.get("entry_context", {}),
                        "ancestor_path": row.context["path"], "conversation": row.context["history"],
                        "supplied_sources": [{"id": s["id"], "title": s["title"], "passages": [p for p in passages if p["source_id"] == s["id"]]} for s in sources],
-                       "library_catalog": [{"id": d.id, "title": d.content.get("title")} for d in base.rank_documents(self.library(session, row), data.message)[:12]] if tools else [],
                        "tools_allowed": tools,
                        "decisions": row.context.get("decisions", {}),
                        "executed_actions": row.response["actions"]}
+            if tools:
+                content["library_catalog"] = [{"id": d.id, "title": d.content.get("title")}
+                                              for d in base.rank_documents(self.library(session, row), data.message)[:12]]
             if data.mode == "discuss":
                 review = row.context.get("prior_review")
                 answers = row.context.get("answered_follow_ups", {})
@@ -1787,6 +2659,8 @@ class ConversationRunner(base.AgentRunner):
                         review.get("follow_up"), answers)}
                 content["answered_follow_ups"] = answers
 
+            reply_type = PreparedReply if data.mode == "prepare" else Reply
+
             def validate(raw):
                 value = json.loads(raw)
                 citations = [Citation.model_validate(c) for c in value.get("citations", [])]
@@ -1794,8 +2668,12 @@ class ConversationRunner(base.AgentRunner):
                 # The model selects immutable passage IDs, not cross-referenced UUIDs.
                 # For a prepared candidate these citations ARE its source binding.
                 if value.get("candidate"):
+                    value["candidate"].setdefault("question", row.context["node"]["question"])
                     value["candidate"]["source_ids"] = list(dict.fromkeys(catalog[c.passage_id]["source_id"] for c in citations))
-                reply = Reply.model_validate(value)
+                reply = reply_type.model_validate(value)
+                if data.mode == "prepare" and reply.experiment_plan:
+                    identification.check_plan(reply.experiment_plan, [data.message, row.context["node"]["question"],
+                                              row.context["node"]["constraints"]], [catalog[c.passage_id]["quote"] for c in citations])
                 if any(c.passage_id not in catalog for c in reply.citations): raise ValueError("unknown_evidence_passage")
                 if reply.next_action and reply.next_action.action in base.TOOL_NAMES:
                     if reply.next_action.action not in content["tools_allowed"]: raise ValueError("tool_not_allowed")
@@ -1809,11 +2687,19 @@ class ConversationRunner(base.AgentRunner):
                     if reply.candidate.question != row.context["node"]["question"]: raise ValueError("candidate_question_changed")
                 return reply
 
-            schema = Reply.model_json_schema()
-            schema["$defs"]["QuestionNode"]["properties"].pop("source_ids", None)
+            schema = reply_type.model_json_schema()
+            instruction = INSTRUCTION
+            if data.mode == "prepare":
+                identification.design_schema(schema)
+                schema["required"].append("experiment_plan")
+                instruction += "\n有候选时在顶层 experiment_plan 给出与候选相同对照的拟议方案，否则填 null。" + identification.PLAN_RULES
+            node_schema = schema["$defs"]["QuestionNode"]
+            node_schema["properties"].pop("source_ids", None)
+            node_schema["properties"].pop("question")
+            node_schema["required"].remove("question")
             schema["$defs"]["Citation"]["properties"]["passage_id"]["enum"] = list(catalog)
             reply = self.call(session, row, configured, content,
-                              schema=schema, instruction=INSTRUCTION, validator=validate,
+                              schema=schema, instruction=instruction, validator=validate,
                               stage="idea_"+data.mode, max_tokens=5000 if data.mode in {"prepare", "transfer"} else 2800)
             if reply is None or self.stopped(session, row): return
             plan = reply.next_action
@@ -1833,7 +2719,10 @@ class ConversationRunner(base.AgentRunner):
             if reply.candidate:
                 observations = [{"source_id": e["source_id"], "quote": e["quote"], "observation": e["explanation"]}
                                 for e in evidence]
-                version_id = preview_version(session, row, reply.candidate, reply.message, sources, observations)
+                cited = [{**retrieval.binding(session.get(Document, s["id"])), **s}
+                         for s in sources if s["id"] in reply.candidate.source_ids]
+                version_id = preview_version(session, row, reply.candidate, reply.message, cited, observations,
+                    experiment_plan=reply.experiment_plan.model_dump(mode="json") if reply.experiment_plan else None)
                 row.response = {**row.response, "version_id": version_id}
             row.status = "answered"; row.updated_at = now(); session.commit(); return
 
@@ -1857,8 +2746,10 @@ def replay(session, row):
             detail = row.request["question"] + "\n" + "\n".join(fields.get(k,k)+"："+v for k,v in row.request.get("entry_context",{}).items() if v)
         items.append({**event, "speaker": "user", "detail": detail})
     for turn in turns(session, row):
-        items.append({"id": turn.request_id+":user", "at": turn.created_at, "kind": "question", "speaker": "user",
-                      "message": "提出问题", "detail": turn.request["message"], "node_id": turn.request["node_id"]})
+        automatic = turn.context.get("automatic", {}).get("parent")
+        items.append({"id": turn.request_id+":user", "at": turn.created_at, "kind": "question",
+                      "speaker": "ai" if automatic else "user", "message": "自动研究" if automatic else "提出问题",
+                      "detail": turn.request["message"], "node_id": turn.request["node_id"]})
         if turn.status not in ACTIVE:
             reply = turn.response.get("reply") or {}
             items.append({"id": turn.request_id+":reply", "at": turn.updated_at, "kind": "reply", "speaker": "ai",
@@ -1877,14 +2768,40 @@ def replay(session, row):
             "legacy_note": "旧记录未保存逐步树快照，仅回放已记录的事件。" if not complete else ""}
 
 
+def paper_document(session, project_id, actor_id, workspace_id, turn_id, document_id):
+    root = owned(session, project_id, actor_id, workspace_id)
+    turn = owned(session, project_id, actor_id, turn_id, TURN)
+    if turn.context["workspace_id"] != root.request_id:
+        raise DomainError("idea_not_found", 404)
+    if turn.response.get("receipt"):
+        handoff.require_current(turn, matrix=True)
+    did = str(document_id)
+    saved = turn.response.get("temporary_papers", {}).get(did)
+    if saved:
+        doc = Document(**saved)
+        if doc.project_id != project_id or doc.id != did or digest(doc.text) != doc.text_hash:
+            raise DomainError("idea_material_changed", 409)
+        return doc
+    for entry in turn.response.get("survey_papers", []):
+        raw = entry["paper"]
+        if retrieval.snapshot_id(project_id, raw["external_id"], raw["version"], digest(raw["text"])) != did:
+            continue
+        doc = retrieval.snapshot_input(project_id, DocumentInput.model_validate(raw))
+        if doc.id == did:
+            return doc
+    raise DomainError("document_not_found", 404)
+
+
 def routes(settings, db_session, actor):
     router = APIRouter(prefix="/api/projects/{project_id}/idea-workspaces")
 
     @router.get("")
     def listing(project_id: str, user=Depends(actor), session=Depends(db_session)):
         require_member(session, project_id, user.id)
-        rows = session.scalars(select(AssistantTurn).where(AssistantTurn.project_id == project_id, AssistantTurn.actor_id == user.id,
-                               AssistantTurn.context["feature"].as_string() == FEATURE).order_by(AssistantTurn.created_at.desc()).limit(60)).all()
+        rows = session.scalars(select(AssistantTurn).where(
+            AssistantTurn.project_id == project_id, AssistantTurn.actor_id == user.id,
+            AssistantTurn.context["feature"].as_string() == FEATURE, AssistantTurn.status != "deleted",
+        ).order_by(AssistantTurn.created_at.desc()).limit(60)).all()
         return [{"id": r.request_id, "question": r.response["nodes"][0]["question"], "created_at": r.created_at,
                  "entry_kind": r.request.get("entry_kind", "literature"),
                  "candidate_ids": list(dict.fromkeys(c for n in r.response["nodes"] for c in
@@ -1894,6 +2811,30 @@ def routes(settings, db_session, actor):
     def replay_record(project_id: str, workspace_id: UUID, user=Depends(actor), session=Depends(db_session)):
         return replay(session, owned(session, project_id, user.id, workspace_id))
 
+    @router.get("/{workspace_id}/turns/{turn_id}/papers/{document_id}")
+    def read_paper(project_id: str, workspace_id: UUID, turn_id: UUID, document_id: UUID,
+                   response: Response, user=Depends(actor), session=Depends(db_session)):
+        response.headers["Cache-Control"] = "private, no-store"
+        return retrieval.temporary_paper(paper_document(session, project_id, user.id, workspace_id, turn_id, document_id))
+
+    @router.get("/{workspace_id}/report")
+    def export_report(project_id: str, workspace_id: UUID,
+                      format: Literal["md", "json", "pdf", "xlsx", "bib", "csv", "zip", "view"] = "json",
+                      snapshot_id: str | None = None, user=Depends(actor), session=Depends(db_session)):
+        root = owned(session, project_id, user.id, workspace_id)
+        report = idea_report.build_report(session, root, turns(session, root))
+        if snapshot_id and snapshot_id != report.metadata["snapshot_id"]:
+            raise DomainError("idea_report_changed", 409)
+        if format == "view":
+            return Response(json.dumps({"markdown": idea_report.markdown(report), "figures": report.figures,
+                                        "metadata": report.metadata, "evidence": report.evidence}, ensure_ascii=False),
+                            media_type="application/json", headers={"Cache-Control": "private, no-store"})
+        name, mime = idea_report_export.FILES[format]
+        return Response(idea_report_export.export(report, format), media_type=mime, headers={
+            "Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "private, no-store",
+            "X-Report-Snapshot": report.metadata["snapshot_id"],
+        })
+
     @router.post("")
     def start(project_id: str, data: Start, user=Depends(actor), session=Depends(db_session)):
         return create(session, project_id, user.id, data)
@@ -1901,6 +2842,27 @@ def routes(settings, db_session, actor):
     @router.get("/{workspace_id}")
     def get(project_id: str, workspace_id: UUID, user=Depends(actor), session=Depends(db_session)):
         return view(session, owned(session, project_id, user.id, workspace_id))
+
+    @router.delete("/{workspace_id}")
+    def delete_conversation(project_id: str, workspace_id: UUID, user=Depends(actor), session=Depends(db_session)):
+        require_member(session, project_id, user.id, write=True)
+        with request_execution_lock(session.get_bind(), project_id, user.id, workspace_id, wait_seconds=2) as acquired:
+            if not acquired:
+                raise DomainError("assistant_request_in_progress", 409)
+            root = owned(session, project_id, user.id, workspace_id)
+            history = turns(session, root)
+            if any(t.status in ACTIVE or t.status == "waiting_check" for t in history):
+                raise DomainError("idea_delete_busy", 409)
+            # Call accounting and duplicate request checks still need the original rows.
+            for row in [root, *history]:
+                row.request = {}
+                row.response = {}
+                row.context = {"feature": row.context["feature"]}
+                row.status = "deleted"
+                row.error = None
+                row.updated_at = now()
+            session.commit()
+            return {"deleted": str(workspace_id)}
 
     @router.post("/{workspace_id}/chat")
     def chat(project_id: str, workspace_id: UUID, data: Chat, user=Depends(actor), session=Depends(db_session)):
@@ -1918,26 +2880,27 @@ def routes(settings, db_session, actor):
             root = owned(session, project_id, user.id, workspace_id)
             row = owned(session, project_id, user.id, turn_id, TURN)
             if row.context["workspace_id"] != root.request_id: raise DomainError("idea_not_found", 404)
-            if (row.context.get("verification") or row.context.get("review")) and row.status not in {"queued","running","waiting_check"}:
+            # Polling can still show the preceding step when its successor is already queued.
+            run = row.context.get("automatic")
+            if run and row.status == "answered":
+                row = next((t for t in turns(session, root) if t.status in ACTIVE and
+                            t.context.get("automatic", {}).get("run_id") == run["run_id"]), row)
+            if row.status not in {"queued","running","waiting_check"}:
                 return view(session, root)
             row.context = {**row.context, "cancel_requested": True}
             if row.status in {"queued", "waiting_check"}:
                 if row.status == "waiting_check" and not row.response["decision"]["message"]:
                     row.response = {**row.response, "reply": None}
                 row.status = "cancelled"
+                job = None
                 if row.context.get("verification"):
                     waiting = row.response.get("waiting")
                     if waiting and waiting["owns_job"]:
                         job = session.get(DiscoveryJob, waiting["job_id"])
                         if job.status in {"queued", "running"}:
                             job.cancel_requested = True
-                    receipt = verification_receipt(row, "cancelled", reason="用户已取消检验。")
-                    row.response = {**row.response, "waiting": None, "receipt": receipt}
-                if row.context.get("review"):
-                    row.response = {**row.response, "receipt": literature.receipt(row, "cancelled", "已取消综述。")}
-                if row.context.get("retrieval"):
-                    receipt = retrieval.receipt(row, "cancelled", {}, [], ["用户已取消"])
-                    row.response = {**row.response, "receipt": receipt.model_dump(mode="json")}
+                    row.response = {**row.response, "waiting": None}
+                stopped_receipt(row, "用户已取消本次任务。", job)
                 row.response = base.event(row.response, "cancelled", "本次请求已停止，迟到的回执不再推进。")
             session.commit(); return view(session, root)
 

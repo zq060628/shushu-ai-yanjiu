@@ -296,10 +296,9 @@ async function recognizeImages(ctx, areas, signal) {
   }
 }
 
-export async function pdfTranslationPage(sheet, pdfjs, content, signal) {
+export async function pdfTranslationPage(sheet, pdfjs, page, signal) {
   const bounds = sheet.getViewport({scale:1});
   const viewport = sheet.getViewport({scale:2400 / Math.max(bounds.width, bounds.height)});
-  const page = el("div", undefined, "pdf-translation-page");
   const original = el("canvas"), background = el("canvas"), patches = el("canvas");
   const overlay = document.createElementNS(svgNS, "svg");
   const width = Math.ceil(viewport.width), height = Math.ceil(viewport.height);
@@ -310,8 +309,8 @@ export async function pdfTranslationPage(sheet, pdfjs, content, signal) {
   overlay.setAttribute("viewBox", "0 0 " + width + " " + height);
   original.setAttribute("aria-label", "原始 PDF 第 " + sheet.pageNumber + " 页");
   patches.setAttribute("aria-hidden", "true");
+  page.style.aspectRatio = width + " / " + height;
   page.append(original, patches, overlay);
-  content.append(page);
 
   async function draw(canvas, operationsFilter) {
     signal.throwIfAborted();
@@ -428,10 +427,10 @@ export async function pdfTranslationPage(sheet, pdfjs, content, signal) {
       if (note.isConnected) { note.remove(); return; }
       page.querySelector(".pdf-note")?.remove();
       const anchor = mark.getBoundingClientRect(), box = page.getBoundingClientRect();
-      const view = content.getBoundingClientRect();
-      note.style.maxWidth = Math.min(340, content.clientWidth - 24) + "px";
+      const view = page.closest(".translation-content").getBoundingClientRect();
+      note.style.maxWidth = Math.min(340, view.width - 24) + "px";
       page.append(note);
-      note.style.left = Math.max(view.left + 8, Math.min(anchor.left, view.left + content.clientWidth - note.offsetWidth - 8)) - box.left + "px";
+      note.style.left = Math.max(view.left + 8, Math.min(anchor.left, view.right - note.offsetWidth - 8)) - box.left + "px";
       const top = anchor.bottom + 4 + note.offsetHeight > view.bottom ? anchor.top - 4 - note.offsetHeight : anchor.bottom + 4;
       note.style.top = Math.max(view.top, top) - box.top + "px";
     }

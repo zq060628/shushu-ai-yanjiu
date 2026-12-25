@@ -401,7 +401,7 @@ class AgentRunner:
             update(session, row, end_tool)
             if self.stopped(session, row): return
 
-    def call(self, session, row, configured, content, data=None, *, schema=None, instruction=None, validator=None, max_calls=MAX_CALLS, stage="scientific_exploration_agent", max_tokens=6000):
+    def call(self, session, row, configured, content, data=None, *, schema=None, instruction=None, validator=None, validation_messages=None, max_calls=MAX_CALLS, stage="scientific_exploration_agent", max_tokens=6000):
         body = {**structured_output_options(configured), "model": configured.llm_model,
                 "temperature": 0.3, "max_tokens": max_tokens, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": (instruction or INSTRUCTION) + json.dumps(schema or decision_schema(content["supplied_sources"]), ensure_ascii=False)}, {"role": "user", "content": json.dumps(content, ensure_ascii=False)}]}
@@ -445,7 +445,7 @@ class AgentRunner:
                 codes = {"unverified_quote", "unobserved_source", "incomplete_hypothesis_assessment", "ungrounded_assessment", "incomplete_answer",
                          "unknown_evidence_passage", "paper_fact_evidence_mismatch", "duplicate_clue_key", "conflict_requires_two_works",
                          "tool_requires_condition", "condition_already_resolved", "all_branch_pairs_required", "response_not_object"}
-                code = str(error) if str(error) in codes else "invalid_response"
+                code = str(error) if str(error) in codes or str(error) in (validation_messages or {}) else "invalid_response"
                 issues = [{"type": code}]
                 explanation = {"unverified_quote": "模型引文未能逐字匹配实际材料", "unobserved_source": "问题引用了未核实的来源", "incomplete_hypothesis_assessment": "竞争解释的证据判断不完整", "ungrounded_assessment": "证据判断没有关联有效来源", "incomplete_answer": "模型输出未完成"}.get(code, "模型响应未通过校验")
                 explanation = {"unknown_evidence_passage":"模型引用的节选编号或引文字段不符合要求",
@@ -453,6 +453,8 @@ class AgentRunner:
                     "duplicate_clue_key":"模型返回了重复线索编号","conflict_requires_two_works":"文献分歧未关联两篇不同工作",
                     "tool_requires_condition":"补查行动没有关联有效的待核实条件","condition_already_resolved":"补查行动关联的条件已解决",
                     "all_branch_pairs_required":"研究方向之间的对比不完整","response_not_object":"模型未返回要求的数据对象"}.get(code,explanation)
+                if validation_messages:
+                    explanation = validation_messages.get(code, explanation)
                 if isinstance(error,json.JSONDecodeError):
                     issues=[{"type":"invalid_json"}];explanation="模型返回内容不是完整有效的 JSON"
             budget.annotate(session, row, attempt["attempt_id"], {"validation_issues": issues})

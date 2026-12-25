@@ -8,7 +8,7 @@ import secrets
 import time
 from pathlib import Path
 from urllib.parse import urlencode
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
@@ -260,8 +260,13 @@ class Yila:
             # The official single-source tool requires a credit ceiling and an exact string enum.
             # Yila collects 60 by default. Return that pool in the same billed call for a survey.
             limit = 60 if pool else protocol.max_results_per_query
+            offset = (protocol.page - 1) * limit
+            pageable = {"offset", "limit"} <= self.tools["yila_search_papers"]["properties"].keys()
+            if offset and not pageable:
+                return SearchResult("unsupported_tool_schema", details=details)
             values = dict(topic=query[:300], queries=[query], sources="OpenAlex only", max_credits=30,
-                          idempotency_key=key, offset=0, limit=limit,
+                          idempotency_key=str(uuid5(NAMESPACE_URL, f"{key}:{offset}:{limit}")) if offset else key,
+                          offset=offset, limit=limit,
                           year_from=protocol.date_from.year, year_to=protocol.date_to.year)
             if self.project:
                 values["project_id"] = self.project
@@ -288,12 +293,14 @@ class Yila:
                     continue
                 docs.append(doc)
             total = result.get("total")
+            more = total is not None and total > offset + min(len(papers), limit)
             details.update(returned=len(papers), parsed=parsed, unknown_date_count=unknown, total_available=total,
                 credits_charged=result.get("credits_charged"), replay=bool(result.get("replay")),
                 delivered_sources=result.get("delivered_sources", []),
                 missing_abstract_count=sum(d.provenance["metadata_only"] for d in docs),
                 source_incomplete=parsed < min(len(papers), limit),
-                truncated=total is not None and total > min(len(papers), limit), pagination_unknown=total is None)
+                offset=offset, next_offset=offset + limit if pageable and more and len(papers) >= limit else None,
+                truncated=more, pagination_unknown=total is None)
             return SearchResult("succeeded" if parsed or not papers else "invalid_response", docs, details)
         except httpx.HTTPStatusError as exc:
             details["http_status"] = exc.response.status_code

@@ -4,7 +4,7 @@ import re
 import unicodedata
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from . import exploration_agent as tools
 from .research_index import citation_fields, representatives, saved_full_text_versions, title_key, tokens
@@ -15,6 +15,12 @@ class FollowUp(StrictModel):
     question: str = Field(min_length=3, max_length=180)
     options: list[str] = Field(min_length=1, max_length=3)
     impact: str = Field(default="", max_length=200)
+
+    @field_validator("options", mode="before")
+    @classmethod
+    def suggested_choices(cls, values):
+        # The UI supplies its own undecided option after the suggested answers.
+        return values[:3] if isinstance(values, list) else values
 
 
 class Focus(StrictModel):

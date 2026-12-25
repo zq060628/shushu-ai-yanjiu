@@ -45,8 +45,13 @@ class SearchProviders:
     def __init__(self, settings, transport=None):
         self.settings, self.transport = settings, transport
 
-    def search(self, source: str, query: str, protocol: Protocol):
-        if source in {"semantic_scholar", "arxiv", "github_issues", "web"}:
+    def paper_query(self, paper_id, protocol):
+        from .semantic_sources import paper_query
+
+        return paper_query(self.settings, self.transport, paper_id, protocol)
+
+    def search(self, source: str, query: str, protocol: Protocol, *, related_ids=()):
+        if source in {"semantic_scholar", "arxiv", "github_issues", "web", "crossref", "dblp", "openreview"}:
             from .source_adapters import search_additional
 
             return search_additional(self.settings, self.transport, source, query, protocol)
@@ -69,6 +74,8 @@ class SearchProviders:
                 "page": protocol.page,
             }
             exact = openalex_doi_filter(query)
+            if related_ids:
+                exact = "ids.openalex:" + "|".join(related_ids)
             if exact:
                 params["filter"] = exact + "," + params["filter"]
                 details.update(matching="identifier", compiled_query=exact)
@@ -142,6 +149,7 @@ class SearchProviders:
                             full_text_url=(item.get("best_oa_location") or {}).get("pdf_url"),
                             provenance={
                                 "source": "openalex",
+                                "related_works": item.get("related_works") or [],
                                 "venue": ((item.get("primary_location") or {}).get("source") or {}).get("display_name"),
                                 "publication_type": item.get("type"),
                                 "endpoint": url,

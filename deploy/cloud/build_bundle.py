@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FILES = (
     'Dockerfile', '.dockerignore', 'pyproject.toml', 'uv.lock', 'alembic.ini',
     'compose.team.yaml', 'compose.team.tls.yaml', 'compose.team.restored.yaml',
-    'README.md', 'scripts/backup_assets.py',
+    'README.md', '多智能体科研空白发现方案.md', 'scripts/backup_assets.py',
 )
 FOLDERS = ('src', 'migrations', 'vendor', 'deploy')
 

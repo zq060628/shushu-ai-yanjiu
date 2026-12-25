@@ -14,11 +14,11 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 from sqlalchemy import select, update
 
-from . import budget, idea_verification as verification
+from . import budget, idea_scoop as scoop, idea_verification as verification
 from . import idempotency as _idempotency
 from .acquisition import Acquisition
 from .candidate_identity import candidate_identity
-from .citation_sources import citation_seed
+from .citation_sources import citation_pages, citation_seed
 from .counter_materials import comparison_material_scope
 from .counter_obligations import attempt_has_gap, candidate_attempts, counter_obligations
 from .dataset_sources import reference_catalog, reference_check
@@ -40,7 +40,7 @@ from .document_coverage import reading_scope
 from .execution_contract import ContractError, check_contract, make_contract
 from .experiment_review import experiment_design_fingerprint, preserve_prerequisites
 from .intake import model_context
-from .paper_search import local_results, protocol_for, search_key
+from .paper_search import local_results, protocol_for, search_key, search_pages
 from .material_followup import freeze_selection, validate_selection_snapshot
 from .model import (
     CATALOG_COMPARISON_INSTRUCTION,
@@ -59,6 +59,7 @@ from .providers import SearchProviders, SearchResult
 from .repository_files import sample_repository_files
 from .research_contract import experiment_readiness, interval_decision_text
 from .research_index import (
+    comparison_windows,
     diverse_comparison_order,
     evidence_catalog,
     excerpts,
@@ -72,7 +73,7 @@ from .research_index import (
     title_key,
 )
 from .research_map import IMPLEMENTATIONS, freeze_map, inspect_map
-from .schemas import CandidateInput, EvidenceInput, PairwiseComparison, Protocol, SemanticScholarCursor
+from .schemas import CandidateInput, EvidenceInput, PairwiseComparison, Protocol
 from .scope_screening import date_bounds, screen_documents
 from .segmented_reading import ReadingAdmissionError, compare_segmented, observed_reading_scope, segment_windows
 from .services import (
@@ -920,7 +921,7 @@ class DiscoveryRunner:
                 plan = self.structured(
                     verification.Frame, verification.CRITERIA,
                     {"claim": check["blind"], "date_to": str(self.request.date_to),
-                     "query_policy": "已有指定查询或固定材料，返回空数组" if fixed or self.request.keywords else "仅本地检索，queries 必须提供一至两条英文反查词。"},
+                     "query_policy": "已有指定查询或固定材料，返回空数组" if fixed or self.request.keywords else "仅本地检索，依次提供原始问题、宽领域、方法特征三条不同的英文反查词。"},
                     "plan",
                 )
                 frame = plan.model_dump()
@@ -931,7 +932,13 @@ class DiscoveryRunner:
                 query_source = "candidate_local"
             if not queries and not fixed:
                 raise Halt("verification_query_required")
-            self.result(verification_frame={**frame, "queries": queries},
+            routes = {}
+            if query_source == "criteria" and frame.get("axes"):
+                for label, query in zip(scoop.ROUTES, queries):
+                    routes.setdefault(" ".join(query.split()).casefold(), (query.strip(), label))
+                routes = dict(routes.values())
+                queries = list(routes)
+            self.result(verification_frame={**frame, "queries": queries}, verification_routes=routes,
                 verification_query_source=query_source,
                 queries=list(dict.fromkeys(queries)), plan_rationale=frame["P2"]["rationale"],
                 scope=None, document_ids=[], candidate_ids=[], opportunities=[],
@@ -1039,13 +1046,7 @@ class DiscoveryRunner:
                                      "details": details})
                 ids.extend(found)
             else:
-                source_cursor, previous_page = None, None
-                seen_cursors = set()
-                for page in range(1, self.request.max_pages + 1):
-                    protocol = p.model_copy(update={"page": page})
-                    if source == "semantic_scholar":
-                        protocol.semantic_scholar_cursor = source_cursor
-                        protocol.semantic_scholar_plain_text = question_keywords
+                def fetch(protocol):
                     self.check_cancel()
                     key = search_key(source, protocol)
                     prior = self.previous_search(key, stage, query)
@@ -1057,41 +1058,13 @@ class DiscoveryRunner:
                         found, response = self.external(
                             source, query, stage,
                             lambda protocol=protocol, source=source: self.providers.search(source, query, protocol),
-                            page=page, search_key=key,
+                            page=protocol.page, search_key=key,
                         )
                         current_page = len(self.job.attempts) - 1
                     ids.extend(found)
-                    if source == "semantic_scholar" and response is not None:
-                        if response.status == "succeeded" and previous_page is not None:
-                            self.search_page_audit(
-                                previous_page, pagination_followed_by_attempt_index=current_page
-                            )
-                    if (
-                        response is None
-                        or response.status != "succeeded"
-                        or not response.details.get("truncated")
-                    ):
-                        break
-                    if source == "semantic_scholar":
-                        following = response.details.get("next_cursor")
-                        if following is None:
-                            break
-                        try:
-                            source_cursor = SemanticScholarCursor.model_validate(following)
-                        except ValidationError:
-                            self.search_page_audit(current_page, pagination_error="invalid_next_cursor")
-                            break
-                        cursor_key = digest(source_cursor.model_dump(exclude={"page"}))
-                        if (
-                            cursor_key in seen_cursors
-                            or source_cursor.page != page + 1
-                            or source_cursor.query_hash != response.details.get("query_hash")
-                            or source_cursor.mode != response.details.get("search_mode")
-                        ):
-                            self.search_page_audit(current_page, pagination_error="cursor_context_mismatch")
-                            break
-                        seen_cursors.add(cursor_key)
-                        previous_page = current_page
+                    return response, current_page
+
+                search_pages(source, p, self.request.max_pages, fetch, self.search_page_audit, keywords=question_keywords)
         self.result(document_ids=list(dict.fromkeys([*self.job.result.get("document_ids", []), *ids])))
         return list(dict.fromkeys(ids))
 
@@ -1400,67 +1373,20 @@ class DiscoveryRunner:
         return added
 
     def citation_pages(self, doc, seed, stage, hop):
-        """Alternate directions so one large reference list cannot consume both budgets."""
-        active = {direction: {"offset": 0, "previous": None} for direction in ("references", "citations")}
         added = []
-        for page in range(1, self.request.max_pages + 1):
-            for direction, cursor in list(active.items()):
 
-                def acquire(page=page, direction=direction, offset=cursor["offset"]):
-                    if page == 1:
-                        return self.acquisition.citations(seed, direction, self.request.max_results)
-                    return self.acquisition.citations(
-                        seed, direction, self.request.max_results, page=page, offset=offset
-                    )
+        def fetch(direction, page, offset, acquire):
+            found, response = self.external(
+                "citation_chain", seed + ":" + direction, stage, acquire,
+                seed=seed, seed_document_id=doc.id, hop=hop, direction=direction, page=page, offset=offset,
+            )
+            added.extend(found)
+            index = len(self.job.attempts) - 1
+            if response is None:
+                return self.job.attempts[index]["status"], {}, index
+            return response.status, response.details, index
 
-                found, response = self.external(
-                    "citation_chain",
-                    seed + ":" + direction,
-                    stage,
-                    acquire,
-                    seed=seed,
-                    seed_document_id=doc.id,
-                    hop=hop,
-                    direction=direction,
-                    page=page,
-                    offset=cursor["offset"],
-                )
-                added.extend(found)
-                index = len(self.job.attempts) - 1
-                previous = cursor["previous"]
-                success = response is not None and response.status == "succeeded"
-                if success and previous is not None:
-                    self.citation_page_audit(previous, pagination_followed_by_attempt_index=index)
-                if not success:
-                    self.citation_page_audit(index, citation_stop_reason=self.job.attempts[index]["status"])
-                    del active[direction]
-                    continue
-                details = response.details
-                following = details.get(
-                    "next_page" if seed.startswith("https://openalex.org/") else "next_offset"
-                )
-                reason = (
-                    "invalid_continuation"
-                    if details.get("pagination_error")
-                    else "end_of_results"
-                    if not details.get("truncated")
-                    else "invalid_continuation"
-                    if type(following) is not int
-                    or following <= (page if seed.startswith("https://openalex.org/") else cursor["offset"])
-                    else "page_limit"
-                    if page == self.request.max_pages
-                    else None
-                )
-                if reason:
-                    self.citation_page_audit(index, citation_stop_reason=reason)
-                    del active[direction]
-                else:
-                    cursor.update(
-                        offset=following if not seed.startswith("https://openalex.org/") else 0,
-                        previous=index,
-                    )
-            if not active:
-                break
+        citation_pages(self.acquisition, seed, self.request.max_results, self.request.max_pages, fetch, self.citation_page_audit)
         return added
 
     def citation_page_audit(self, index, **details):
@@ -1538,7 +1464,8 @@ class DiscoveryRunner:
                 "candidate_id": snapshot["id"],
                 "candidate": content,
                 "support": [],
-                "counter_queries": self.job.result["queries"][:2],
+                "counter_queries": (self.job.result["queries"] if self.job.result.get("verification_frame")
+                                    else self.job.result["queries"][:2]),
                 "why_this_matters": "对已有候选进行增量反证，不重新生成主张。",
                 "feasibility": "unknown",
                 "feasibility_reason": "沿用既有资源条件，需要核对新证据。",
@@ -2315,12 +2242,16 @@ class DiscoveryRunner:
                 if selected_mode
                 else {d.id: d for d in self.scoped_documents(scientific, "counter:" + item["candidate_id"])}
             )
+            frame = self.job.result.get("verification_frame")
+            axes = (frame or {}).get("axes")
+            primary = None
             if selected_mode:
                 ordered = [by_id[did] for did in self.request.comparison_selection.document_ids]
             else:
-                ordered, _ = representatives(
-                    list(by_id.values()), item["candidate"]["claim"] + " " + " ".join(item["counter_queries"])
-                )
+                question = item["candidate"]["claim"] + " " + " ".join(item["counter_queries"])
+                if axes:
+                    question += " " + " ".join(filter(None, axes.values()))
+                ordered, duplicates = representatives(list(by_id.values()), question)
             if not selected_mode and not baseline:
                 ordered.sort(key=lambda d: (d.content.get("text_kind") != "full_text",
                                             title_key(d.content["title"]) not in lead_titles))
@@ -2341,6 +2272,15 @@ class DiscoveryRunner:
             ]
             already_compared = {c.document_id for c in compared}
             ordered = [d for d in ordered if d.id not in already_compared]
+            # The user authorizes a total comparison cap, not cap × rounds.
+            allocation = math.ceil(
+                (self.request.max_comparisons - len(ids)) / (self.request.max_rounds - number + 1)
+            )
+            if axes and not baseline and len(queries) > 1 and "material_selection" not in active_round:
+                attempts, _ = candidate_attempts(self.job, item["candidate_id"])
+                ordered, active_round["query_candidates"] = scoop.shortlist(
+                    ordered, duplicates, queries, attempts, allocation, primary,
+                )
             # Preserve the frozen single-pass baseline. Other runs prefer new
             # bibliographic leads before repeated publication versions.
             scheduling = []
@@ -2348,12 +2288,8 @@ class DiscoveryRunner:
                 ordered, scheduling = diverse_comparison_order(
                     ordered, self.documents(already_compared), self.job.result.get("work_relations", [])
                 )
-            # The user authorizes a total comparison cap, not cap × rounds.
-            allocation = math.ceil(
-                (self.request.max_comparisons - len(ids)) / (self.request.max_rounds - number + 1)
-            )
             if "material_selection" not in active_round:
-                if (self.model_call_limit is not None and self.job.result.get("verification_frame")
+                if (self.model_call_limit is not None and frame
                         and not selected_mode and self.request.comparison_reading == "segmented"):
                     remaining = self.model_call_limit - len(self.job.calls)
                     for position, doc in enumerate(ordered[:allocation]):
@@ -2378,7 +2314,6 @@ class DiscoveryRunner:
                 **{did: reading_scope(by_id[did]) for did in chosen if did in by_id},
             }
             self.result(opportunities=items)
-            frame = self.job.result.get("verification_frame")
             for doc_id in chosen:
                 if doc_id not in by_id:
                     continue
@@ -2426,6 +2361,10 @@ class DiscoveryRunner:
                                 "is absent. Keep the corresponding verdict unknown if necessary."
                             )
                             packet["background"] = frame["P1"]["checks"]
+                            if axes:
+                                packet["axes"] = axes
+                                instruction += (" Preserve the authors' explicit rationale for the key insight and "
+                                                "the scope of the mechanism in relevant facet citations.")
                         output = self.structured(
                             verification.Assessment if joint else CatalogComparison,
                             verification.COMPARE if joint else instruction,
@@ -2470,7 +2409,15 @@ class DiscoveryRunner:
                         raise Halt("segmented_reading_call_budget_insufficient") from None
                 else:
                     target = {"facets": frame["P2"]["checks"]} if frame else item["candidate"]
-                    body, _ = model_request(self.model_settings, target, doc, p)
+                    windows = None
+                    if axes:
+                        # Search the author's rationale without changing the frozen experiment.
+                        terms = dict(target["facets"])
+                        terms["core_mechanism"] += " " + " ".join(
+                            filter(None, (axes["core_mechanism"], axes["key_insight"]))
+                        )
+                        windows = comparison_windows(doc, {"facets": terms})
+                    body, _ = model_request(self.model_settings, target, doc, p, windows=windows)
                     source_input = json.loads(body["messages"][1]["content"])
                     if frame:
                         source_input.update(criteria=frame, hypothesis=item["candidate"]["hypothesis"],

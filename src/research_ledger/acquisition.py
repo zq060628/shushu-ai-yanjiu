@@ -18,6 +18,7 @@ from .db import digest, now
 from .html_text import PageText
 from .model import chat_client
 from .paper_sources import alternate_links, known_links, openalex_pdfs, paper_ids
+from .research_index import title_key
 from .pdf_extract import MAX_PDF_BYTES, extract_pdf
 from .providers import SearchResult, acquisition_error, reconstruct_abstract
 from .repository_files import repository_file_kind
@@ -224,6 +225,8 @@ def parsed_document(source, raw, ctype, url, audit, text_limit=None):
         segments=segments,
         provenance={**source.get("provenance", {}), **audit, **metadata},
     )
+    if data["provenance"].get("metadata_only"):
+        data["provenance"]["metadata_only"] = False
     if source["kind"] in {"repository", "web_page"}:
         data["kind"] = "project_document" if source["kind"] == "repository" else "web_page"
     return DocumentInput.model_validate(data), metadata
@@ -292,12 +295,18 @@ class Acquisition:
         result = SearchResult("no_public_copy", details={"request_sent": False})
         _, aid = paper_ids(source)
         urls = chain(known_links(source), alternate_links(self, source, attempts) if lookup_alternates else ())
+        canonical = None
         if not preview and aid:
+            if lookup_alternates and re.search(r"v\d+$", aid):
+                canonical = "https://arxiv.org/pdf/" + re.sub(r"v\d+$", "", aid)
+                urls = chain(urls, [canonical])
             urls = chain(urls, ["https://arxiv.org/html/" + aid])
         if not preview and source.get("url") and not aid:
             urls = chain(urls, [source["url"]])
         for url in urls:
             # Resolve and pin every new destination separately. Never forward provider credentials.
+            edition = source.get("archive_editions", {}).get(url)
+            verify_revision = url == canonical
             for _ in range(6):
                 if not url or url in visited:
                     break
@@ -307,10 +316,20 @@ class Acquisition:
                     attempts.append({"status": "public_https_url_required"})
                     break
                 target = {**source, "full_text_url": url}
+                if edition:
+                    target["provenance"] = {**source.get("provenance", {}), "openaire_edition": edition}
                 if identifier_audit(target, source["external_id"])["status"] == "conflict":
                     attempts.append({"status": "source_identity_conflict"})
                     break
                 result, raw = self._read_source(target, url, preview=preview)
+                # The canonical PDF can change. Only its own version stamp binds it to this revision.
+                if verify_revision and result.documents and not re.search(
+                    rf"(?im)^arxiv:[ \t]*{re.escape(aid)}[ \t]+\[", result.documents[0].text[:6000]
+                ):
+                    result = SearchResult("source_identity_conflict")
+                if (edition and result.documents and
+                        title_key(source["title"]) not in title_key(result.documents[0].text[:4000])):
+                    result = SearchResult("source_identity_conflict")
                 details = result.details
                 attempts.append({"host": parsed.hostname, "status": result.status,
                                  "http_status": details.get("http_status")})
@@ -490,6 +509,7 @@ class Acquisition:
                         url=item.get("doi") or item["id"],
                         external_id=item["id"],
                         version="citation:" + digest(item)[:24],
+                        authors=[a.get("author", {}).get("display_name", "") for a in item.get("authorships", [])][:200],
                         published_on=item.get("publication_date"),
                         text=text,
                         text_kind="abstract",
@@ -502,6 +522,8 @@ class Acquisition:
                             "source": "openalex",
                             **({"is_retracted": item["is_retracted"]} if "is_retracted" in item else {}),
                             "open_access_urls": openalex_pdfs(item),
+                            "venue": ((item.get("primary_location") or {}).get("source") or {}).get("display_name"),
+                            "publication_type": item.get("type"),
                             "citation_seed": external_id,
                             "citation_direction": direction,
                             "retrieved_at": now(),

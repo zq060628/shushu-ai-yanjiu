@@ -8,7 +8,7 @@ from uuid import UUID
 from pydantic import Field, ValidationError, model_validator
 from sqlalchemy import select
 
-from . import idea_retrieval as retrieval
+from . import idea_handoff as handoff, idea_retrieval as retrieval, idea_scoop as scoop
 from .db import (
     Candidate,
     Comparison,
@@ -20,7 +20,7 @@ from .db import (
 )
 from .discovery_schemas import ComparisonSelection, DiscoveryInput
 from .document_coverage import model_reading_has_gap
-from .model import CatalogComparison, ModelSpan, validate_model_comparison
+from .model import CatalogComparison, CatalogFacet, ModelSpan, validate_model_comparison
 from .research_index import work_groups
 from .schemas import Facets, PairwiseComparison, StrictModel
 from .services import DomainError, validate_comparison
@@ -32,10 +32,13 @@ SYSTEM = """你是真实性检验智能体。优先查找最强先例，包括�
 CRITERIA = (
     SYSTEM
     + """
-在看到文献和预期赢家之前，冻结两个可独立回答的问题。先写 P1，再写 P2。
-P1 是干预前基线。只问 background 对象在标准条件下有没有测过基础指标。即使只做常规评估，
+在看到文献和预期赢家之前，冻结两个可独立回答的问题。最外层依次写 P1、P2、axes、contributions、queries。
+P1 是干预前基线。只问对 background 对象是否实际执行过基础操作并记录基础指标。即使只做常规评估，
 不知道任何拟议干预，也能在 P1 六个维度全部判 supported。不得写入新组别、错配、分层、消融、
-重加权、配对差或新实验所要求的统计方法。若没有 background 就从 population 和 measurement 提取基础量。
+重加权、配对差或新实验所要求的统计方法。优先用 background.metric，否则从 background.control 提取一个直接可测的基础量。
+若对照同时有整体任务和子环节指标，P1 只选整体任务的原始观测量，不能要求同时报告子环节指标。
+P1 的 setting 写具体操作，不写“标准条件”或“常规条件”这类无法核对的要求。constraints 仅问基础量所需的分母或单位。
+拟议的回放环境、校准规则、观察窗和受控扰动仅属 P2。即使写在外层 population 中，也不能再加到 background 的对象上。
 P2 检验新对照。六项 checks 各问一件事，不能把整个实验复制六次。task 问基础任务，population_data 问对象，
 setting 问平台及阶段，core_mechanism 问新干预和必要对照，constraints 问其他必需条件，target_outcome 问指标与时点。
 若仅干预不同，其余相同维度要能单独成立。分层、样本量和统计改进仅在决定问题本身时才作为必要条件。
@@ -46,7 +49,15 @@ population_data 只写研究对象，不写样本个数、配对或估计方法�
 不代表已经做过重复训练或等效性检验。除非原题明确要求检验统计等效性，不能把作者拟采用的统计流程当成查新条件。
 question 中性。defeat_if 是同一实验怎样做就算回答，即使结果与预测相反也算，禁止写成缺少什么就不成立。
 partial_if 列只能部分重合的情况，rationale 说明等价做法。保留原问题的硬条件，不追加设备或预期赢家。
-queries 只供本地检索时给出一至两条简洁英文术语，固定材料或已有指定查询时返回 []。"""
+缺测、无法区分、仅有代用指标都不能写成 defeat_if。若需要跨研究核对，先写单篇原文能实际回答的判据。
+axes 冻结 P2 对应的四个独立查新点。problem_framing 写科学问题的输入、输出与评价方式，
+core_mechanism 写区别于基线的具体操作，key_insight 写该操作成立所依赖的关键解释或假设，
+application_domain 写实际应用领域。不能用方法名重复充当洞见，原题推不出洞见时该项填 null。
+contributions 必填。把 P2 拆成 1–3 个独立可反驳的最小研究主张，按核心程度依次编号 N1、N2、N3。
+每项 statement 用中性短句写清对象、操作、必要对照与观测，不预设结果，不声称首创。defeat_if 写一篇原始工作
+做过什么就能推翻该项新意。不要把背景、改名、换设备或两个方法未曾组合单列为贡献。不同主张分别考虑本地反查词。
+queries 仅供本地检索。依次给出三条不同的英文检索词组，复述原始问题、宽领域（3 至 5 词）、
+具体方法特征（5 至 8 词）。固定材料或已有指定查询时返回 []。"""
 )
 COMPARE = (
     SYSTEM
@@ -59,7 +70,10 @@ COMPARE = (
 joint 判断所引证的实验是否为同一次，部分不同也须如实给出真实试验组。不得因为缺少新干预而删去基线实验。
 对每个命题只取最强的一个原始实验。supported 仅指覆盖条件，different 须有明确不相容的原文，
 模糊、未报告、转述或不确定用 unknown。逐项 reasoning 给出实际测量和差异，只引用本篇目录 segment_ids。
-facets 只有六个指定维度。补充说明写入相应的 reasoning，不增加 *_note 字段。
+P1.facets 和 P2.facets 只有六个维度，每一项 verdict 只允许 supported、different、unknown。
+部分重合不足以支持判据时，不得填 match 或 partial。没有明确不相容的依据就用 unknown，在 reasoning 解释缺项。
+逐项检查 partial_if。若需要原始观测而只有代理量、需要合计而只测了部分对象，target_outcome 不得判 supported。
+已实测但无显著差异与没有测量是两回事。不得用单篇的局部结果替代判据要求的完整范围。
 先在整篇找能直接推翻主张的单个实验。没有时，选实际执行了核心方法对照的最近实验作为比较对象。
 先定这项实验的位置，再逐项对照六维。若对照只做在另一种对象、序列或时间窗，
 如实引用该实验并将不一致的维度标为 different，boundary 同引实际适用范围。
@@ -75,6 +89,16 @@ boundary 可以另引本篇目录中作者明确说明局限的片段；这些�
 由你重新加权、模拟或推算出的结果不能证明原作者执行过该方法。只靠重算支持的维度填 unknown，
 不能把算出的数和原文结果相等当作原文实施了同一方法。区分作者原始报告和你的推断。
 若有原文明示的研究边界且差异有研究价值，boundary 给出引文编号、差异和价值，否则 null。
+若 criteria.axes 存在，必须在 P2.overlap 对该篇逐项独立比较科学问题、核心机制、关键洞见、应用领域。
+仅 P2.overlap 的四项用 overlap_level，填 match（等价）、partial（有明确共同点和差异）、different（原文明示不兼容）、unknown。
+分别写短 reasoning，明确本篇做法与拟议做法的差异。除 unknown 外均须引用本篇目录 segment_ids。
+可另引作者阐明原理的片段。关键洞见必须有原文解释，不能从方法类似反推。未报告、仅转述、无冻结洞见
+或无法联系到所选实验时填 unknown。不得混用多篇或多个实验。没有 criteria.axes 则不填 overlap。
+对 criteria.contributions 的每个 claim_id，在 P2.contributions 单独核对一次。只按该项 defeat_if 判断。
+verdict 为 covered 表示本篇同一实验已直接覆盖，结果方向不影响覆盖。condition_only 表示只换数据、场景或参数。
+substantive_difference 必须存在有原文支持的实质差异，scientific_value 说明差异如何改变可检验的结论，
+segment_ids 须含与 P2.boundary 及 different 维度相同的依据，不能以原文未提及代替。
+其余填 unknown。reasoning 明确对比本篇和拟议方案，除 unknown 外须引用本实验的编号，允许追加独立依据。
 只在还缺一个能从未读原文核实的事实时给出 need。不可索取新实验结果。不判断新颖性。"""
 )
 SUPPLEMENT = (
@@ -127,15 +151,28 @@ class Criterion(StrictModel):
     rationale: str = Field(min_length=5, max_length=800)
 
 
+class Contribution(StrictModel):
+    claim_id: Literal["N1", "N2", "N3"]
+    statement: str = Field(min_length=8, max_length=400)
+    defeat_if: str = Field(min_length=8, max_length=400)
+
+
 class Frame(StrictModel):
     P1: Criterion
     P2: Criterion
-    queries: list[str] = Field(max_length=2)
+    axes: scoop.Axes | None = Field(default=None, exclude_if=lambda v: v is None)
+    contributions: list[Contribution] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
+    queries: list[str] = Field(max_length=3)
 
     @model_validator(mode="after")
     def distinct(self):
+        if ([c.claim_id for c in self.contributions] != [f"N{i+1}" for i in range(len(self.contributions))]
+                or len({c.statement.casefold() for c in self.contributions}) != len(self.contributions)
+                or any(re.search(r"全球首[次个]|从未有人|无人研究|已证明创新|world['’]s first", c.statement, re.I)
+                       for c in self.contributions)):
+            raise ValueError("invalid_contribution_list")
         if self.P1.question == self.P2.question or any(
-            not q or len(q) > 200 for q in self.queries
+            not q.strip() or len(q) > 200 for q in self.queries
         ):
             raise ValueError("invalid_verification_plan")
         return self
@@ -193,9 +230,11 @@ class Joint(CatalogComparison):
                 facets[name] = {**facet, "reasoning": facet["reasoning"] + " " + note}
         return {**value, "facets": facets}
 
-    def bind(self, catalog):
+    def bind(self, catalog, *, extra_segments=()):
         bound = super().bind(catalog)
-        extra = list(self.boundary.segment_ids) if self.boundary else []
+        extra = list(extra_segments)
+        if self.boundary:
+            extra.extend(self.boundary.segment_ids)
         if len(self.groups) > 1:
             # An extra table caption can locate a separate experiment. It cannot
             # establish a facet, and separate experiments never give joint support.
@@ -212,7 +251,10 @@ class Joint(CatalogComparison):
 
     @model_validator(mode="after")
     def bind_experiment_facets(self):
+        if self.boundary:
+            self.boundary.segment_ids = [retrieval.segment_key(i) for i in self.boundary.segment_ids]
         for group in self.groups:
+            group.segment_ids = [retrieval.segment_key(i) for i in group.segment_ids]
             if group.facet_names:
                 segments = [getattr(self.facets, name).segment_ids for name in group.facet_names]
                 ids = list(dict.fromkeys(sid for refs in segments for sid in refs))
@@ -236,9 +278,35 @@ class Need(StrictModel):
     question: str = Field(min_length=5, max_length=300)
 
 
+class ContributionFinding(CatalogFacet):
+    claim_id: Literal["N1", "N2", "N3"]
+    verdict: Literal["covered", "condition_only", "substantive_difference", "unknown"]
+    scientific_value: str = Field(default="", max_length=400)
+
+
+class CoreJoint(Joint):
+    overlap: scoop.Overlap | None = Field(default=None, exclude_if=lambda v: v is None)
+    contributions: list[ContributionFinding] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
+
+    @model_validator(mode="after")
+    def distinct_findings(self):
+        if len({f.claim_id for f in self.contributions}) != len(self.contributions):
+            raise ValueError("duplicate_contribution_finding")
+        findings = [getattr(self.overlap, axis) for axis in scoop.AXES] if self.overlap else []
+        for finding in [*findings, *self.contributions]:
+            finding.segment_ids = [retrieval.segment_key(i) for i in finding.segment_ids]
+        return self
+
+    def bind(self, catalog):
+        ids = [sid for finding in self.overlap.model_dump().values()
+               for sid in finding["segment_ids"]] if self.overlap else []
+        ids.extend(sid for finding in self.contributions for sid in finding.segment_ids)
+        return super().bind(catalog, extra_segments=ids)
+
+
 class Assessment(StrictModel):
     P1: Joint
-    P2: Joint
+    P2: CoreJoint
     need: Need | None = None
 
 
@@ -336,16 +404,26 @@ def inspect(joint, doc, catalog, windows):
     if any(not set(group.segment_ids).intersection(used) for group in joint.groups) or (
             len(joint.groups) == 1 and anchors - set(used)):
         raise ValueError("unbound_experiment_anchor")
-    labels = set()
-    for span in bound.evidence[:len(used)]:
-        labels.update(
-            m.casefold()
-            for m in re.findall(
-                r"(?:\bexperiment(?=\s|\d)|\bexp\.|实验|试验)\s*([0-9]+[a-z]?|[一二三四五六七八九十]+|[A-Z]\b)",
-                span.quote,
-                re.IGNORECASE,
-            )
-        )
+    overlap = joint.overlap.model_dump() if isinstance(joint, CoreJoint) and joint.overlap else {}
+    contributions = {f.claim_id: f.model_dump() for f in joint.contributions} if isinstance(joint, CoreJoint) else {}
+    claim_labels = {key: set() for key in contributions}
+    axis_ids = {i for f in overlap.values() for i in f["segment_ids"]}
+    labels, axis_labels = set(), set()
+    for span in bound.evidence:
+        found = {m.casefold() for m in re.findall(
+            r"(?:\bexperiment(?=\s|\d)|\bexp\.|实验|试验)\s*([0-9]+[a-z]?|[一二三四五六七八九十]+|[A-Z]\b)",
+            span.quote, re.IGNORECASE,
+        )}
+        if span.segment_id in used:
+            labels.update(found)
+        if span.segment_id in axis_ids:
+            axis_labels.update(found)
+        for key, finding in contributions.items():
+            if span.segment_id in finding["segment_ids"]:
+                claim_labels[key].update(found)
+    for key, finding in contributions.items():
+        if len(labels | claim_labels[key]) > 1 or not anchors.intersection(finding["segment_ids"]):
+            finding["verdict"] = "unknown"
     groups = joint.groups
     if len(labels) > 1 or len(groups) > 1:
         same = "no"
@@ -375,6 +453,9 @@ def inspect(joint, doc, catalog, windows):
     return bound, {
         "same_experiment": same,
         "experiment_labels": sorted(labels),
+        "overlap": overlap,
+        "contributions": contributions,
+        "overlap_conflict": len(labels | axis_labels) > 1,
         "groups": [g.model_dump() for g in groups],
         "original": joint.original,
         "effect": joint.effect,
@@ -411,6 +492,10 @@ def record(claim, ref, doc, scope, versions, bound, audit, ids):
         "experiment_labels": audit["experiment_labels"],
         "groups": [linked(g) for g in audit["groups"]],
         "effect": audit["effect"],
+        **({"overlap": {k: linked(f) for k, f in audit["overlap"].items()},
+            "overlap_conflict": audit["overlap_conflict"]} if audit["overlap"] else {}),
+        **({"contributions": {k: linked(f) for k, f in audit["contributions"].items()}}
+           if audit["contributions"] else {}),
         "boundary": linked(audit["boundary"]) if audit["boundary"] else None,
         "rationale": bound.rationale,
         "original": audit["original"],
@@ -496,21 +581,87 @@ def adjudicate(frame, records, complete, *, formal=False):
     return claims
 
 
+def _check_target(frame, rec):
+    """Hold an explicit denial of the required measurement, preserving the original evidence."""
+    if not rec["direct"]:
+        return rec
+    metric = frame[rec["claim_id"]]["checks"]["target_outcome"]
+    target = re.sub(r"\s+", "", metric).removesuffix("值")
+    reason = re.sub(r"\s+", "", rec["facets"]["target_outcome"]["reasoning"])
+    if len(target) >= 2 and re.search(
+        r"(?:而非|并非|未(?:给出|报告|提供|记录|测量|测得))(?:以[^，。；]{1,15}为单位的)?"
+        + re.escape(target) + r"(?:绝对)?值?(?=[，。；,;.]|$)", reason
+    ):
+        return {**rec, "direct": False, "issues": [f"指标判定与依据矛盾，须核实是否测得“{metric}”。"]}
+    return rec
+
+
+CONTRIBUTION_LABELS = {"covered": "已有覆盖", "condition_only": "仅条件差异",
+                       "substantive_difference": "有实质差异依据", "unknown": "证据不足"}
+
+
+def contribution_checks(frame, records, complete):
+    """One direct precedent defeats a claim. Retention requires a positive boundary on every comparison."""
+    findings = []
+    for claim in frame.get("contributions", []):
+        papers = []
+        for rec in records:
+            if rec["claim_id"] != "P2":
+                continue
+            item = rec.get("contributions", {}).get(claim["claim_id"])
+            verdict = item["verdict"] if item else "unknown"
+            ids = item["evidence_ids"] if item else []
+            reason = item["reasoning"] if item else "本篇未完成该项核对。"
+            if rec["issues"] or rec["same_experiment"] != "yes":
+                verdict = "unknown"
+                reason = "原文或同一实验的归属待核。"
+            if verdict == "substantive_difference":
+                different = {eid for f in rec["facets"].values() if f["verdict"] == "different"
+                             for eid in f["evidence_ids"]}
+                boundary = rec["boundary"]
+                if (not boundary or not different.intersection(ids, boundary["evidence_ids"])
+                        or len(item["scientific_value"].strip()) < 5):
+                    verdict = "unknown"
+                    reason = "缺少与实验差异相同的边界引文或可检验的科学价值。"
+            papers.append({"ref": rec["ref"], "title": rec["title"], "verdict": verdict, "reasoning": reason,
+                           "evidence_ids": ids, "scientific_value": item["scientific_value"]
+                           if verdict == "substantive_difference" else ""})
+        decisions = {p["verdict"] for p in papers}
+        if "covered" in decisions:
+            verdict = "covered"
+        elif not complete or not papers or "unknown" in decisions:
+            verdict = "unknown"
+        elif "condition_only" in decisions:
+            verdict = "condition_only"
+        else:
+            verdict = "substantive_difference"
+        findings.append({**claim, "papers": papers, "verdict": verdict})
+    return findings
+
+
 def report(frame, records, complete, check, *, formal=False):
+    # Stored machine comparisons also pass through here before review or writing.
+    records = [_check_target(frame, r) for r in records]
     claims = adjudicate(frame, records, complete, formal=formal)
     labels = {
-        "answered": "已有直接回答",
-        "bounded_gap": "限定范围内有继续核查的依据",
-        "unresolved": "未定",
+        "answered": "已有直接证据",
+        "bounded_gap": "现有证据仅适用于特定条件",
+        "unresolved": "证据不足",
     }
     lines = [
-        f"{c['claim_id']} {'背景' if c['claim_id'] == 'P1' else '核心'} · {labels[c['coverage']]}。{c['basis'][:600]} 结果与限制为{c['effect']}"
+        f"{'基线实验' if c['claim_id'] == 'P1' else '核心主张'}（{c['claim_id']}）· {labels[c['coverage']]}。{c['basis'][:600]} {c['effect']}"
         for c in claims
     ]
     if claims[0]["coverage"] == "answered" and claims[1]["coverage"] != "answered":
-        lines.append("已有先例只覆盖背景，不能据此否决核心问题。")
+        lines.append("现有研究证实了基线实验，尚不足以判断核心主张。")
     if not complete:
         lines.append("反查或阅读范围有限，不能据此认定空白。")
+    novelty = scoop.compare(frame["axes"], records, complete) if frame.get("axes") else None
+    if novelty:
+        lines.append(novelty["summary"])
+    contributions = contribution_checks(frame, records, complete)
+    for c in contributions:
+        lines.append(f"{c['claim_id']} · {CONTRIBUTION_LABELS[c['verdict']]}。{c['statement']}")
     core = claims[1]
     best = next((r for r in records if r["ref"] == core["strongest"]), None)
     return {
@@ -528,6 +679,9 @@ def report(frame, records, complete, check, *, formal=False):
             )
         ),
         "criteria": frame,
+        "contributions": contributions,
+        "minimum_claim": None,
+        "novelty": novelty,
         "claims": claims,
         "comparisons": records,
         "planned_complete": complete,
@@ -541,19 +695,37 @@ def report(frame, records, complete, check, *, formal=False):
         "need": None,
         "revision": None,
         "formal": formal,
-        "stop_reason": "正式比较仅为建议，等待独立复核。"
+        "stop_reason": "核心主张仍需独立复核。"
         if formal
-        else "只读初核结束，未保存、未改题。",
+        else "初核结论仅适用于所选文献。",
     }
 
 
-def proposal(version):
-    node = version.response["exploration"]["nodes"][0]
-    return {
-        "hypotheses": node["hypotheses"],
-        "interpretation": node["experiment"]["interpretation"],
-        "check": version.context["identification_check"],
-    }
+def conditions_current(source, history):
+    """Only later decisions on this exact question can invalidate the bound comparison."""
+    original = source.context["verification"]["blind"]["decisions"]
+    current = dict(original)
+    for turn in history:
+        if (turn.created_at <= source.created_at or turn.status != "answered"
+                or turn.request["node_id"] != source.request["node_id"]
+                or turn.request["revision"] != source.request["revision"]):
+            continue
+        for change in (turn.response.get("decision") or {}).get("changes", []):
+            current[change["slot"]] = {"kind": change["kind"], "value": change["value"]}
+    return current == original
+
+
+def job_matches(job, row, step):
+    snapshot = job.result.get("recheck_snapshot", {})
+    plan = job.result.get("verification", {})
+    return (job.project_id == row.project_id and job.created_by == row.actor_id
+            and job.request == step["discovery"]
+            and snapshot.get("id") == step["candidate_id"]
+            and snapshot.get("version") == step["candidate_version"]
+            and snapshot.get("content_hash") == step["candidate_hash"]
+            and plan.get("hypothesis_index") == step["hypothesis_index"]
+            and plan.get("blind") == step["blind"]
+            and plan.get("check") == step["proposal"]["check"])
 
 
 def formal_input(request, candidate):
@@ -577,7 +749,7 @@ def formal_input(request, candidate):
     )
 
 
-def bind(session, row, node, visible, request, decision):
+def bind(session, row, node, visible, request, decision, *, resume_source=None):
     data = row.request
     selected = set(data.get("document_ids", []))
     formal = request.candidate_id is not None
@@ -592,7 +764,8 @@ def bind(session, row, node, visible, request, decision):
         (
             t
             for t in visible
-            if any(
+            if (formal and t.request["mode"] == "prepare" and t.request["node_id"] == node["id"]
+                and t.response.get("version_id") == version) or any(
                 d["version_id"] == version and d["duplicate_of"] is None
                 for d in t.response.get("identification", {}).get("drafts", [])
             )
@@ -604,6 +777,7 @@ def bind(session, row, node, visible, request, decision):
         and node.get("draft_ref", {}).get("version_id") != version
     ):
         raise DomainError("idea_draft_expired", 409)
+    handoff.require_current(parent)
     from .assistant import owned
 
     preview = owned(session, row.project_id, row.actor_id, version)
@@ -611,14 +785,19 @@ def bind(session, row, node, visible, request, decision):
         not preview
         or preview.context.get("idea_workspace", {}).get("workspace_id")
         != row.context["workspace_id"]
+        or preview.context.get("agent_run_id") != parent.request_id
     ):
         raise DomainError("idea_draft_expired", 409)
+    proposed = preview.response["exploration"]["nodes"][0]
+    prepared = parent.response.get("version_id") == version
     neutral_input = neutral(
-        preview.response["exploration"]["nodes"][0],
+        proposed,
         preview.request["constraints"],
         row.context["decisions"],
     )
-    metric = preview.context["identification_check"].get("primary_metric")
+    check = ({"origin": "prepare", "counter_queries": [proposed["question"]]}
+             if prepared else preview.context["identification_check"])
+    metric = check.get("primary_metric")
     if metric:
         neutral_input["background"] = {"population": neutral_input["population"], "metric": metric,
                                        "setting": "常规条件下的基础测量，不施加拟议干预"}
@@ -626,11 +805,20 @@ def bind(session, row, node, visible, request, decision):
             # The draft author's sampling and CI choices are not user constraints.
             neutral_input["research_question"] = parent.context["node"]["question"]
             neutral_input["experiment"]["measurement"] = metric
+    else:
+        # A replay describes the proposed protocol, not the population of the baseline.
+        population = re.sub(r"^(?:仿真|模拟|离线)回放中的", "", neutral_input["population"])
+        neutral_input["background"] = {
+            "population": population,
+            "control": neutral_input["experiment"]["control"].partition("。")[0],
+            "setting": "原始任务的基础测量，不限定拟议实验的数据生成方式、设备和干预条件",
+        }
     step = {
         "draft_version": version,
         "origin": parent.request_id,
         "blind": neutral_input,
-        "proposal": proposal(preview),
+        "proposal": {"hypotheses": proposed["hypotheses"],
+                     "interpretation": proposed["experiment"]["interpretation"], "check": check},
         "formal": formal,
         "date_to": str(request.date_to),
     }
@@ -655,13 +843,35 @@ def bind(session, row, node, visible, request, decision):
             or candidate.project_id != row.project_id
             or candidate.lifecycle != "active"
             or candidate.version != request.expected_candidate_version
+            or preview.response["saved_candidates"].get(f"0:{saved['hypothesis_index']}") != candidate.id
             or not candidate.content.get("hypothesis", "").startswith(
                 f"H{saved['hypothesis_index'] + 1}："
             )
         ):
             raise DomainError("candidate_version_conflict", 409)
+        cited = preview.context["sources"]
+        if prepared:
+            # Ordinary previews have cited passages but no diagnosis or design audit.
+            check["overturning_evidence"] = candidate.content["overturning_evidence"]
+            cited = [s for s in cited if s["id"] in proposed["source_ids"]]
+            if not cited or {s["id"] for s in cited} != set(proposed["source_ids"]):
+                raise DomainError("idea_material_changed", 409)
+            bindings = []
+            for s in cited:
+                # Earlier chat previews stored only text and parser hashes.
+                if "content_hash" in s:
+                    bindings.append({k: s[k] for k in ("id", "version", "text_hash", "parse_hash", "content_hash")})
+                else:
+                    doc = session.get(Document, s["id"], populate_existing=True)
+                    if not doc or doc.project_id != row.project_id:
+                        raise DomainError("idea_material_changed", 409)
+                    bindings.append({**retrieval.binding(doc), "text_hash": s["text_hash"], "parse_hash": s["parse_hash"]})
+            retrieval.selected_documents(session, row.project_id, bindings, {})
+            source = {"request": {"records_turn": None}, "bindings": bindings}
+        else:
+            source = parent.context["identification"]["source"]
         step.update(
-            source=parent.context["identification"]["source"],
+            source=source,
             candidate_id=candidate.id,
             candidate_hash=digest(candidate.content),
             candidate_version=candidate.version,
@@ -669,17 +879,19 @@ def bind(session, row, node, visible, request, decision):
             discovery=formal_input(request, candidate).model_dump(mode="json"),
         )
         if request.comparison_reading == "segmented":
+            versions = {b["id"]: b["version"] for b in source["bindings"]}
             step["cited"] = {
                 s["id"]: {"text_hash": s["text_hash"], "parse_hash": s["parse_hash"],
-                          "version": s["version"],
+                          "version": versions[s["id"]],
                           "ranges": [(w["start"], w["end"]) for w in s["windows"]]}
-                for s in preview.context["sources"]
+                for s in cited
                 if not fixed or s["id"] in fixed.document_ids
             }
         decision.use = fixed.document_ids if fixed else [candidate.id]
         decision.target = f"{candidate.id}@{candidate.version}"
     else:
-        source = parent.context["identification"]["source"]
+        # A continuation may cover only the editions selected for the interrupted check.
+        source = resume_source or parent.context["identification"]["source"]
         if request.records_turn:
             records = next(
                 (
@@ -692,6 +904,7 @@ def bind(session, row, node, visible, request, decision):
             )
             if not records or not selected:
                 raise DomainError("idea_material_changed", 409)
+            handoff.require_current(records)
             source = {
                 "request": {"records_turn": records.request_id},
                 "bindings": [
@@ -752,6 +965,14 @@ def bind(session, row, node, visible, request, decision):
     return step
 
 
+def additional_evidence(rec):
+    entries = list(rec.get("overlap", {}).values())
+    entries.extend(rec.get("contributions", {}).values())
+    if rec["boundary"]:
+        entries.append(rec["boundary"])
+    return [eid for entry in entries for eid in entry["evidence_ids"]]
+
+
 def formal_record(
     session, job, item, doc, scope, source, assessment, comparison, ids, documents
 ):
@@ -785,10 +1006,11 @@ def formal_record(
                 facets=result["facets"],
                 rationale=result["rationale"],
             ),
-            additional_evidence_ids=(result["boundary"] or {}).get("evidence_ids", []),
+            additional_evidence_ids=additional_evidence(result),
         )
         result["comparison_id"] = comparison.id
-        item.setdefault("claim_comparisons", []).append(result)
+        # The search stops at the first direct answer, before the report is built.
+        item.setdefault("claim_comparisons", []).append(_check_target(job.result["verification_frame"], result))
 
 
 def has_direct(item):
@@ -848,7 +1070,8 @@ def formal_report(job):
             )
         },
         actual_queries=[
-            {"query": a.get("query"), "source": a.get("source"), "status": a["status"]}
+            {"query": a.get("query"), "source": a.get("source"), "status": a["status"],
+             "route": job.result.get("verification_routes", {}).get(a.get("query"))}
             for a in job.attempts
         ],
         raw_aggregate=item.get("suggested_novelty"),
@@ -898,6 +1121,9 @@ def current_review(session, job, candidate, events, comparisons):
         elif event.kind == "new_evidence_review_needed":
             version = payload["after_version"]
             reason = "new_evidence"
+        elif event.kind == "priority_assessed":
+            version = payload["candidate_version"]
+            reason = "priority_assessed"
         else:
             continue
         if version > expected:
@@ -930,7 +1156,7 @@ def current_review(session, job, candidate, events, comparisons):
                 PairwiseComparison(
                     document_id=doc.id, facets=rec["facets"], rationale=rec["rationale"]
                 ),
-                additional_evidence_ids=(rec["boundary"] or {}).get("evidence_ids", []),
+                additional_evidence_ids=additional_evidence(rec),
             )
         except DomainError:
             reasons.append("引文需重新核对")
@@ -945,13 +1171,8 @@ def current_review(session, job, candidate, events, comparisons):
                 and rec["claim_id"] in audit["claims"]
                 and audit["reviewer"] != candidate.created_by
                 and audit["record_hash"]
-                == digest(
-                    [
-                        r
-                        for r in data["comparisons"]
-                        if r["comparison_id"] == rec["comparison_id"]
-                    ]
-                )
+                == _review_hash([r for r in data["comparisons"] if r["comparison_id"] == rec["comparison_id"]],
+                                data["criteria"])
                 and (
                     claim["claim_id"] == "P1"
                     or latest.get(rec["document"]["id"]) == audit["human_id"]
@@ -984,7 +1205,35 @@ def current_review(session, job, candidate, events, comparisons):
         data["claims"][1]["review_complete"] = False
         reasons.append("另有关键比较尚未复核")
     data["other_pending_comparisons"] = pending_other
-    data["can_revise"] = data["can_revise"] and not reasons
+    core = data["claims"][1]
+    contributions = data["contributions"]
+    if contributions and all(c["verdict"] == "covered" for c in contributions):
+        data["contribution_veto"] = True
+        data["summary"] += "\n各项主张分别已有覆盖，撤下原提案。多篇先例不合并为同一实验。"
+    if not contributions and job.result["verification"]["check"].get("gap_test"):
+        core["eligible"] = False
+        data["contribution_hold"] = "未冻结逐项创新主张，需按原始问题重新核查。"
+    elif candidate.content.get("gap_type") == "untested_combination":
+        core["eligible"] = False
+        data["contribution_hold"] = "仅有技术组合未被尝试的线索，须补充可检验的科学差异。"
+    elif core["eligible"]:
+        if contributions:
+            retained = next((c for c in contributions if c["verdict"] == "substantive_difference"), None)
+            if retained:
+                data["minimum_claim"] = {
+                    "claim_id": retained["claim_id"], "statement": retained["statement"],
+                    "evidence_ids": list(dict.fromkeys(i for p in retained["papers"] for i in p["evidence_ids"])),
+                }
+            else:
+                core["eligible"] = False
+                data["contribution_hold"] = "暂无可保留的实质差异，条件变化或证据不足不能支持创新主张。"
+        else:
+            # Historical checks have only the joint question. Never invent a decomposition after reading.
+            best = next(r for r in data["comparisons"] if r["ref"] == core["strongest"])
+            data["minimum_claim"] = {"claim_id": "P2", "statement": core["question"],
+                                     "evidence_ids": best["boundary"]["evidence_ids"]}
+    data["can_revise"] = (data["can_revise"] and not reasons
+                          and job.result["verification"]["check"].get("origin") != "prepare")
     data.update(
         snapshot_version=snapshot["version"],
         current_version=candidate.version,
@@ -993,6 +1242,10 @@ def current_review(session, job, candidate, events, comparisons):
         pending_document_ids=pending,
     )
     return data
+
+
+def _review_hash(records, criteria):
+    return digest([criteria, records] if criteria.get("contributions") else records)
 
 
 def review_audit(session, candidate, comparison, approval):
@@ -1039,7 +1292,7 @@ def review_audit(session, candidate, comparison, approval):
             PairwiseComparison(
                 document_id=doc.id, facets=rec["facets"], rationale=rec["rationale"]
             ),
-            additional_evidence_ids=(rec["boundary"] or {}).get("evidence_ids", []),
+            additional_evidence_ids=additional_evidence(rec),
         )
         if (
             rec["document"] != retrieval.binding(doc)
@@ -1051,7 +1304,7 @@ def review_audit(session, candidate, comparison, approval):
             raise DomainError("verification_evidence_incomplete", 409)
     return {
         **approval.model_dump(mode="json"),
-        "record_hash": digest(records),
+        "record_hash": _review_hash(records, job.result["verification_frame"]),
         "content_hash": digest(candidate.content),
         "document": retrieval.binding(doc),
     }
@@ -1060,7 +1313,8 @@ def review_audit(session, candidate, comparison, approval):
 def quotations(session, data):
     passages = []
     for rec in data["comparisons"]:
-        entries = list(rec["facets"].values())
+        entries = [*rec["facets"].values(), *rec.get("overlap", {}).values(),
+                   *rec.get("contributions", {}).values()]
         if rec["boundary"]:
             entries.append({"evidence_ids": rec["boundary"]["evidence_ids"],
                             "reasoning": rec["boundary"]["difference"]})
@@ -1088,7 +1342,12 @@ def quotations(session, data):
 
 def repair_rationale_boundary(schema, raw):
     candidates = []
-    for field, remove in (("rationale", False), ("rationale", True), ("need", True)):
+    final_field = "queries" if schema is Frame else "need"
+    boundaries = [("rationale", False), ("rationale", True), (final_field, True)]
+    if schema is Assessment:
+        # P1, P2 and need are siblings. Only a unique, fully validated brace edit is accepted.
+        boundaries.extend([("P2", False), ("P2", True), ("need", False)])
+    for field, remove in boundaries:
         for fixed, pos in object_boundary_candidates(raw, field, remove=remove):
             try:
                 parsed = schema.model_validate_json(fixed)
@@ -1118,7 +1377,7 @@ def initial_check(runner, session, row, configured, docs, valid):
 
     step = row.context["verification"]
 
-    def invoke(task, prompt, schema, **fields):
+    def invoke(task, prompt, schema, *, validate=None, **fields):
         if not valid():
             return None
         runner.permissions(session, row)
@@ -1137,13 +1396,25 @@ def initial_check(runner, session, row, configured, docs, valid):
             schema=schema.model_json_schema(),
             max_tokens=5200,
             stage="idea_" + task,
-            validator=lambda raw: parse_output(schema, raw),
+            validator=lambda raw: validate(parse_output(schema, raw)) if validate else parse_output(schema, raw),
+            validation_messages={
+                "model_unknown_source_segment": "引文编号与所选文献不符",
+                "model_quote_mismatch": "引文与原文不符",
+                "unbound_experiment_anchor": "实验分组缺少对应的原文依据",
+                "unrelated_facet_changed": "补读结果更改了其他已核实的条件",
+            },
         )
         return output if output and valid() else None
 
     checkpoint = row.response.get("verification_checkpoint", {})
+    compare_prompt = COMPARE
     if checkpoint:
         frame = Frame.model_validate(checkpoint["criteria"])
+        compare_prompt += """
+续核时按以下顺序紧凑输出一个 JSON 对象。顶层依次为 P1、P2、need，三者互为同级字段。
+在 P1、P2 内先写完 facets 六项并闭合 facets，再写同级的 rationale、groups、original、joint、effect、boundary。
+overlap 和 contributions 按判据要求仅写在 P2 内。每项说明只写一句，保留关键测量值和原文编号。
+先完整闭合 P1 再写 P2，闭合 P2 再写 need。字符串内的双引号必须转义。不要输出代码围栏或额外说明。"""
     else:
         frame = invoke(
             "verify_criteria", CRITERIA, Frame, claim=step["blind"], query_policy="固定材料，不生成查询"
@@ -1156,7 +1427,8 @@ def initial_check(runner, session, row, configured, docs, valid):
         session.commit()
     criteria = checkpoint["criteria"]
     windows, papers = retrieval.prepare_reading(
-        docs, frame.P2.question + " " + frame.P1.question, cited=step.get("cited")
+        docs, " ".join([frame.P2.question, frame.P1.question, *filter(None, criteria.get("axes", {}).values())]),
+        cited=step.get("cited")
     )
     records, passages, handoffs, missing = [], [], [], []
 
@@ -1196,26 +1468,26 @@ def initial_check(runner, session, row, configured, docs, valid):
         ):
             missing.append(doc.id + " 未比较，超出截止日或没有可读正文。")
             continue
-        answer = Assessment.model_validate(saved) if saved else invoke(
+        # Validate the citations before accepting the response as a completed comparison.
+        def compare(answer):
+            return answer, [add(claim, doc, paper["reading_scope"], paper["evidence_catalog"],
+                                windows[doc.id], getattr(answer, claim), f"{step['id']}/{doc.id}/{claim}")
+                            for claim in ("P1", "P2")]
+
+        comparison = compare(Assessment.model_validate(saved)) if saved else invoke(
             "verify_compare",
-            COMPARE,
+            compare_prompt,
             Assessment,
+            validate=compare,
             criteria=criteria,
             proposal=step["proposal"],
             document=paper,
         )
-        if not answer:
+        if not comparison:
             return
-        for claim in ("P1", "P2"):
-            rec = add(
-                claim,
-                doc,
-                paper["reading_scope"],
-                paper["evidence_catalog"],
-                windows[doc.id],
-                getattr(answer, claim),
-                f"{step['id']}/{doc.id}/{claim}",
-            )
+        answer, pair = comparison
+        for rec in pair:
+            claim = rec["claim_id"]
             records.append(rec)
             need = answer.need
             if (
@@ -1230,7 +1502,10 @@ def initial_check(runner, session, row, configured, docs, valid):
                 pending = need, rec, doc
         if not saved:
             checkpoint = {"criteria": criteria, "compared": {**checkpoint["compared"], key: answer.model_dump()}}
-            row.response = {**row.response, "verification_checkpoint": checkpoint}
+            row.response = {**row.response, "verification_checkpoint": checkpoint,
+                            "checked_papers": [{"id": r["document"]["id"], "title": r["title"],
+                                                "kind": r["reading_scope"]["text_kind"]}
+                                               for r in records if r["claim_id"] == "P2"]}
             session.commit()
     if pending:
         need, prior, doc = pending
@@ -1247,30 +1522,32 @@ def initial_check(runner, session, row, configured, docs, valid):
                 ranges = [*windows[doc.id], *extra[doc.id]]
                 catalog = evidence_catalog(doc.text, ranges)
                 scope = reading_scope(doc, ranges)
-                reply = invoke(
+                delta = handoff.supplement(row, "verify", doc, **need.model_dump())
+                def validate_supplement(reply):
+                    updated = add(need.claim_id, doc, scope, catalog, ranges, reply, prior["ref"])
+                    for k, f in prior["facets"].items():
+                        if k != need.facet and (
+                            f["verdict"] != updated["facets"][k]["verdict"]
+                            or set(f["evidence_ids"]) != set(updated["facets"][k]["evidence_ids"])
+                        ):
+                            raise ValueError("unrelated_facet_changed")
+                    return updated
+
+                updated = invoke(
                     "verify_supplement",
                     SUPPLEMENT
                     + """
 返回该命题更新后的六项。仅修改缺项，其他五项原判和原文位置不变。所有引文使用重建目录的编号。""",
                     Joint,
+                    validate=validate_supplement,
                     need=need.model_dump(),
                     prior=prior,
                     claim=criteria[need.claim_id],
                     evidence_catalog=catalog,
                     reading_scope=scope,
                 )
-                if not reply:
+                if not updated:
                     return
-                updated = add(
-                    need.claim_id, doc, scope, catalog, ranges, reply, prior["ref"]
-                )
-                for k, f in prior["facets"].items():
-                    if k != need.facet and (
-                        f["verdict"] != updated["facets"][k]["verdict"]
-                        or set(f["evidence_ids"])
-                        != set(updated["facets"][k]["evidence_ids"])
-                    ):
-                        raise ValueError("unrelated_facet_changed")
                 evidence = updated["facets"][need.facet]["evidence_ids"]
                 fresh = [
                     i
@@ -1286,21 +1563,23 @@ def initial_check(runner, session, row, configured, docs, valid):
                 ]
                 handoffs.append(
                     {
-                        "receipt": uid(),
-                        "parent": step["id"],
-                        "target": step["draft_version"],
-                        "role": "retrieve",
-                        "deliverable": "evidence",
-                        "return_to": "verify",
-                        "use": [doc.id],
-                        **need.model_dump(),
-                        "stop_when": "核实该项或读完授权片段",
+                        **delta,
                         "evidence": fresh,
                         "before": prior,
-                        "status": "completed" if fresh else "partial",
+                        "status": "completed" if fresh and updated["facets"][need.facet]["verdict"] != "unknown" else "partial",
                     }
                 )
                 if fresh:
+                    if "contributions" in prior and prior["experiment_labels"] == updated["experiment_labels"] and (
+                        [g["location"] for g in prior["groups"]] == [g["location"] for g in updated["groups"]]
+                    ):
+                        updated["contributions"] = prior["contributions"]
+                    # A one-facet supplement never reassigns the original four-axis quotations.
+                    if "overlap" in prior:
+                        updated["overlap"] = prior["overlap"]
+                        updated["overlap_conflict"] = (prior["overlap_conflict"] or
+                            prior["experiment_labels"] != updated["experiment_labels"] or
+                            [g["location"] for g in prior["groups"]] != [g["location"] for g in updated["groups"]])
                     records[records.index(prior)] = updated
     complete = not missing and all(
         not r["issues"] and not model_reading_has_gap(r["reading_scope"])

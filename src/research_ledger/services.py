@@ -271,60 +271,6 @@ def row_dict(row, *, exclude=()):
     return document_identity_view(value) if isinstance(row, Document) else value
 
 
-def record_assisted_comparison(session, project_id, candidate_id, run_id, comparison):
-    """Import an explicitly attributed assistant reading; never claim human confirmation."""
-    candidate_for(session, project_id, candidate_id)
-    run = session.get(Run, run_id)
-    if run is None or run.project_id != project_id or run.candidate_id != candidate_id:
-        raise DomainError("run_not_found", 404)
-    if run.status not in {"completed", "waiting_review"}:
-        raise DomainError("retrieval_must_finish_before_assisted_comparison", 409)
-    if comparison.document_id not in (run.result or {}).get("document_ids", []):
-        raise DomainError("comparison_document_outside_run", 422)
-    validate_comparison(session, project_id, comparison)
-    content = comparison.model_dump()
-    author = "assistant:codex-source-reading"
-    existing = list(
-        session.scalars(
-            select(Comparison).where(
-                Comparison.run_id == run_id,
-                Comparison.document_id == comparison.document_id,
-                Comparison.author_id == author,
-            )
-        )
-    )
-    if any(row.content == content for row in existing):
-        return next(row for row in existing if row.content == content)
-    row = Comparison(
-        project_id=project_id,
-        candidate_id=candidate_id,
-        document_id=comparison.document_id,
-        run_id=run_id,
-        content=content,
-        author_id=author,
-        review_status="machine_checked",
-    )
-    session.add(row)
-    session.flush()
-    session.add(
-        LedgerEvent(
-            project_id=project_id,
-            candidate_id=candidate_id,
-            actor_id=author,
-            kind="assistant_comparison_proposed",
-            payload={
-                "run_id": run_id,
-                "comparison_id": row.id,
-                "method": "assistant reading of fetched source text; not the application's configured model endpoint",
-                "candidate_state_changed": False,
-                "human_review_required": True,
-            },
-        )
-    )
-    session.commit()
-    return row
-
-
 def pending_assessment_snapshot(comparisons):
     """Aggregate the latest machine comparison per document, per candidate.
 

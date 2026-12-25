@@ -10,7 +10,7 @@ from datetime import date
 import httpx
 
 from .arxiv_query import QueryError
-from .db import digest
+from .db import digest, now
 from .model import chat_client
 from .providers import SearchResult
 from .schemas import DocumentInput, SemanticScholarCursor
@@ -59,6 +59,24 @@ def search_semantic(settings, transport, query, protocol, details):
         total_semantics="provider estimate; not a certified document count",
         selection_limit=protocol.max_results_per_query,
     )
+    return _fetch(settings, transport, protocol, url, params, details, cursor=cursor, offset=offset)
+
+
+def paper_query(settings, transport, paper_id, protocol):
+    """AI-Researcher PaperQuery, using the same auth, parsing and date checks as keyword search."""
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", paper_id):
+        return SearchResult("invalid_query", details={"request_sent": False})
+    url = "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/" + paper_id
+    params = {"limit": min(20, protocol.max_results_per_query), "fields": FIELDS + ",venue"}
+    details = {"search_mode": "recommendations", "source": "semantic_scholar", "retrieved_at": now(),
+               "endpoint": url, "date_semantics": "recommendations filtered by publication date"}
+    return _fetch(settings, transport, protocol, url, params, details)
+
+
+def _fetch(settings, transport, protocol, url, params, details, *, cursor=None, offset=0):
+    mode = details["search_mode"]
+    bulk = mode == "bulk_boolean"
+    fingerprint = details.get("query_hash")
     headers = {"User-Agent": "ResearchOpportunityLedger/0.2"}
     if settings.semantic_scholar_api_key:
         headers["x-api-key"] = settings.semantic_scholar_api_key
@@ -72,14 +90,16 @@ def search_semantic(settings, transport, query, protocol, details):
                 details={**details, "retry_after": response.headers.get("retry-after")},
             )
         payload = response.json()
-        records = payload["data"]
+        records = payload["recommendedPapers" if mode == "recommendations" else "data"]
         total = payload.get("total")
         if isinstance(total, str) and re.fullmatch(r"[0-9]{1,32}", total):
             total = int(total)
         if not isinstance(records, list) or (total is not None and (type(total) is not int or total < 0)):
             raise ValueError("invalid_search_batch")
         next_cursor = None
-        if bulk:
+        if mode == "recommendations":
+            has_more = False
+        elif bulk:
             token = payload.get("token")
             if token is not None:
                 next_cursor = SemanticScholarCursor(
@@ -129,7 +149,8 @@ def search_semantic(settings, transport, query, protocol, details):
                 kind="technical_report" if "Report" in (item.get("publicationTypes") or []) else "paper",
                 text=item["abstract"], text_kind="abstract", full_text_url=(item.get("openAccessPdf") or {}).get("url") or None,
                 license_note="Semantic Scholar metadata; publisher full-text rights apply",
-                provenance={"source": "semantic_scholar", "retrieved_at": details["retrieved_at"]},
+                provenance={"source": "semantic_scholar", "retrieved_at": details["retrieved_at"],
+                            **({"venue": item["venue"]} if item.get("venue") else {})},
             ))
         selected = documents[:protocol.max_results_per_query]
         details.update(
@@ -138,7 +159,7 @@ def search_semantic(settings, transport, query, protocol, details):
             missing_abstract_count=missing, unknown_date_count=undated, outside_date_count=outside,
             not_saved_count=max(0, len(documents) - len(selected)),
             next_cursor=next_cursor,
-            pagination_unknown=total is None or (has_more and next_cursor is None),
+            pagination_unknown=mode != "recommendations" and (total is None or (has_more and next_cursor is None)),
             source_incomplete=len(records) > processing_limit or len(documents) > len(selected) or outside > 0,
             truncated=has_more or len(records) > processing_limit or len(documents) > len(selected),
         )

@@ -17,6 +17,7 @@ from .db import AssistantTurn, Candidate, Comparison, Document, LedgerEvent, Pro
 from .execution_lock import request_execution_lock
 from .model import model_transport, post_chat_completion, structured_output_options
 from .model_config import ModelEndpointBlocked, for_project, public_status
+from .research_contract import ExperimentPlan, MetricPlan
 from .schemas import CandidateInput, GapType, StrictModel
 from .services import DomainError, require_member
 
@@ -324,6 +325,30 @@ def _execute(session, configured, row, body, data, transport):
     return view(row)
 
 
+def selected_experiment(node, hypothesis_index, check):
+    """The control is shared by the competing explanations. Their decision rules are not."""
+    experiment = node.experiment
+    chosen = node.hypotheses[hypothesis_index]
+    plan = ExperimentPlan.model_validate((check or {}).get("experiment_plan") or {})
+    plan.intervention = experiment.intervention
+    if not plan.baselines:
+        plan.baselines = [experiment.control]
+    if not plan.metrics:
+        plan.metrics = [MetricPlan(name=(check or {}).get("primary_metric") or "主要测量",
+                                   definition=experiment.measurement, direction="target",
+                                   decision_rule=experiment.interpretation)]
+    if not plan.steps:
+        plan.steps = [experiment.control, experiment.intervention, experiment.measurement, experiment.interpretation]
+    plan.hypothesis_failure_condition = chosen.falsification
+    plan.inference.support_rule = chosen.prediction
+    plan.inference.refute_rule = chosen.falsification
+    if not plan.inference.isolation:
+        plan.inference.isolation = experiment.confound
+    if not plan.inference.inconclusive_rule:
+        plan.inference.inconclusive_rule = "对照无法区分竞争解释或估计精度不足时，保留未定。"
+    return plan
+
+
 def promote(session, project_id, actor_id, request_id, data, *, workspace=None):
     require_member(session, project_id, actor_id, write=True)
     budget.lock_project(session, project_id)
@@ -353,6 +378,7 @@ def promote(session, project_id, actor_id, request_id, data, *, workspace=None):
         minimum_experiment="\n".join(f"{label}：{getattr(experiment, field)}" for field, label in (
             ("intervention", "干预"), ("control", "对照"), ("measurement", "测量"),
             ("interpretation", "区分性判据"), ("confound", "混杂因素"))),
+        experiment_plan=selected_experiment(node, data.hypothesis_index, check or row.context) if workspace else None,
         overturning_evidence=check["overturning_evidence"] if check else "已有工作在相同研究对象、条件与核心机制下明确研究并验证了本问题及所选解释，将削弱或推翻该候选的新颖性；须逐篇核查。问题：" + node.question,
     )
     candidate = Candidate(project_id=project_id, created_by=actor_id,
